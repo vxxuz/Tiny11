@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Scripts to build a trimmed-down Windows 11 image with Visual C++ Runtime auto-installer (RunOnce Method).
 
@@ -55,16 +55,166 @@ function Set-RegistryValue {
     }
 }
 
+function Set-RegistryDefaultValue {
+    param (
+        [string]$path,
+        [string]$type = 'REG_SZ',
+        [string]$value = ''
+    )
+    try {
+        & 'reg' 'add' $path '/ve' '/t' $type '/d' $value '/f' | Out-Null
+        Write-Output "Set default registry value: $path"
+    } catch {
+        Write-Output "Error setting default registry value: $_"
+    }
+}
+
+function Add-RegistryKey {
+    param (
+        [string]$path
+    )
+    try {
+        & 'reg' 'add' $path '/f' | Out-Null
+    } catch {
+        Write-Output "Error adding registry key: $_"
+    }
+}
+
 function Remove-RegistryValue {
     param (
-		[string]$path
-	)
-	try {
-		& 'reg' 'delete' $path '/f' | Out-Null
-		Write-Output "Removed registry value: $path"
-	} catch {
-		Write-Output "Error removing registry value: $_"
-	}
+        [string]$path
+    )
+    $regPath = 'Registry::' + ($path -replace '^HKLM\\', 'HKEY_LOCAL_MACHINE\')
+    if (Test-Path -LiteralPath $regPath) {
+        try {
+            & 'reg' 'delete' $path '/f' 2>$null | Out-Null
+            Write-Output "Removed registry key: $path"
+        } catch {
+            Write-Output "Error removing registry key: $_"
+        }
+    }
+}
+
+function Remove-RegistryProperty {
+    param (
+        [string]$path,
+        [string]$name
+    )
+    $regPath = 'Registry::' + ($path -replace '^HKLM\\', 'HKEY_LOCAL_MACHINE\')
+    if (Test-Path -LiteralPath $regPath) {
+        & 'reg' 'delete' $path '/v' $name '/f' 2>$null | Out-Null
+    }
+}
+
+function Set-ServiceStartup {
+    param (
+        [string]$name,
+        [int]$start,
+        [switch]$removeDelayed,
+        [switch]$removeTriggers
+    )
+    $svcRegPath = "Registry::HKEY_LOCAL_MACHINE\zSYSTEM\ControlSet001\Services\$name"
+    if (Test-Path -LiteralPath $svcRegPath) {
+        $svcKey = "HKLM\zSYSTEM\ControlSet001\Services\$name"
+        Set-RegistryValue $svcKey 'Start' 'REG_DWORD' "$start"
+        if ($removeDelayed) {
+            Remove-RegistryProperty $svcKey 'DelayedAutostart'
+        }
+        if ($removeTriggers) {
+            Remove-RegistryValue "$svcKey\TriggerInfo"
+        }
+    }
+}
+
+function Grant-OfflineRegKeyOwnership {
+    param (
+        [string]$subKey
+    )
+    try {
+        $adminId = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+        $sysId   = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'
+        $hklm    = [Microsoft.Win32.Registry]::LocalMachine
+        $rk = $hklm.OpenSubKey(
+            $subKey,
+            [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+            [System.Security.AccessControl.RegistryRights]'TakeOwnership,ReadPermissions,ChangePermissions'
+        )
+        if (-not $rk) { return }
+        $acl = $rk.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
+        $acl.SetOwner($adminId)
+        $rk.SetAccessControl($acl)
+        $rk.Close()
+
+        $rk = $hklm.OpenSubKey(
+            $subKey,
+            [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
+            [System.Security.AccessControl.RegistryRights]'ChangePermissions,ReadPermissions'
+        )
+        if (-not $rk) { return }
+        $acl = $rk.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($adminId, 'FullControl', 'ContainerInherit', 'None', 'Allow')))
+        $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($sysId, 'FullControl', 'ContainerInherit', 'None', 'Allow')))
+        $rk.SetAccessControl($acl)
+        $rk.Close()
+    } catch {}
+}
+
+function Grant-OfflineRegTreeOwnership {
+    param (
+        [string]$baseSubKey
+    )
+    Grant-OfflineRegKeyOwnership -subKey $baseSubKey
+    try {
+        $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($baseSubKey)
+        if ($rk) {
+            $childNames = $rk.GetSubKeyNames()
+            $rk.Close()
+            foreach ($child in $childNames) {
+                Grant-OfflineRegTreeOwnership -baseSubKey "$baseSubKey\$child"
+            }
+        }
+    } catch {}
+}
+
+function Remove-OfflineScheduledTask {
+    param (
+        [string]$relativeTaskPath,
+        [string]$tasksDir,
+        [string]$adminAccount
+    )
+    $rel = $relativeTaskPath.TrimStart('\')
+    $cacheSubBase = 'zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache'
+    $treeSubKey   = "$cacheSubBase\Tree\$rel"
+    $treeRegPath  = "Registry::HKEY_LOCAL_MACHINE\$treeSubKey"
+
+    if (Test-Path -LiteralPath $treeRegPath) {
+        Grant-OfflineRegTreeOwnership -baseSubKey $treeSubKey
+        $taskIds = @()
+        $selfId = (Get-ItemProperty -LiteralPath $treeRegPath -Name 'Id' -ErrorAction SilentlyContinue).Id
+        if ($selfId) { $taskIds += $selfId }
+        Get-ChildItem -LiteralPath $treeRegPath -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+            $cid = (Get-ItemProperty -Path $_.PSPath -Name 'Id' -ErrorAction SilentlyContinue).Id
+            if ($cid) { $taskIds += $cid }
+        }
+        foreach ($tid in ($taskIds | Select-Object -Unique)) {
+            foreach ($bucket in @('Tasks', 'Plain', 'Logon', 'Boot', 'Maintenance', 'UnifiedSchedule')) {
+                $bSubKey  = "$cacheSubBase\$bucket\$tid"
+                $bRegPath = "Registry::HKEY_LOCAL_MACHINE\$bSubKey"
+                if (Test-Path -LiteralPath $bRegPath) {
+                    Grant-OfflineRegTreeOwnership -baseSubKey $bSubKey
+                    Remove-Item -LiteralPath $bRegPath -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        Remove-Item -LiteralPath $treeRegPath -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    $diskTarget = Join-Path $tasksDir $rel
+    if (Test-Path -LiteralPath $diskTarget) {
+        & 'takeown' '/f' $diskTarget '/r' '/d' 'Y' 2>$null | Out-Null
+        & 'icacls' $diskTarget '/grant' "$($adminAccount):(F)" '/t' '/c' '/q' 2>$null | Out-Null
+        Remove-Item -LiteralPath $diskTarget -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 
 #---------[ Execution ]---------#
@@ -196,74 +346,163 @@ $packages = & 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Get-Provis
         }
     }
 
-$packagePrefixes = 'AppUp.IntelManagementandSecurityStatus',
-'Clipchamp.Clipchamp', 
-'MicrosoftWindows.Client.WebExperience',
-'DolbyLaboratories.DolbyAccess',
-'DolbyLaboratories.DolbyDigitalPlusDecoderOEM',
-'Microsoft.ApplicationCompatibilityEnhancements',
-'Microsoft.BingNews',
-'Microsoft.BingSearch',
-'Microsoft.BingWeather',
-'Microsoft.Copilot',
-'Microsoft.CrossDeviceExperienceHost',
-'Microsoft.Windows.CrossDevice',
-'MicrosoftWindows.CrossDevice',
-'Microsoft.GamingApp',
-'Microsoft.GamingServices',
-'Microsoft.GetHelp',
-'Microsoft.Getstarted',
-'Microsoft.Microsoft3DViewer',
-'Microsoft.MicrosoftOfficeHub',
-'Microsoft.MicrosoftSolitaireCollection',
-'Microsoft.MicrosoftStickyNotes',
-'Microsoft.MixedReality.Portal',
-'Microsoft.MSPaint',
-'Microsoft.Office.OneNote',
-'Microsoft.OfficePushNotificationUtility',
-'Microsoft.OutlookForWindows',
-'Microsoft.Paint',
-'Microsoft.People',
-'Microsoft.PowerAutomateDesktop',
-'Microsoft.SkypeApp',
-'Microsoft.StartExperiencesApp',
-'Microsoft.Todos',
-'Microsoft.Wallet',
-'Microsoft.Windows.DevHome',
-'Microsoft.Windows.Copilot',
-'Microsoft.Windows.Teams',
-'Microsoft.WindowsAlarms',
-'Microsoft.WindowsCamera',
-'microsoft.windowscommunicationsapps',
-'Microsoft.WindowsFeedbackHub',
-'Microsoft.WindowsMaps',
-'Microsoft.WindowsSoundRecorder',
-'Microsoft.WindowsTerminal',
-'Microsoft.Xbox.TCUI',
-'Microsoft.XboxApp',
-'Microsoft.XboxGameOverlay',
-'Microsoft.XboxGamingOverlay',
-'Microsoft.XboxIdentityProvider',
-'Microsoft.XboxSpeechToTextOverlay',
-'Microsoft.YourPhone',
-'Microsoft.ZuneMusic',
-'Microsoft.ZuneVideo',
-'MicrosoftCorporationII.MicrosoftFamily',
-'MicrosoftCorporationII.QuickAssist',
-'MSTeams',
-'MicrosoftTeams', 
-'Microsoft.WindowsTerminal',
-'Microsoft.549981C3F5F10',
-'Microsoft.WindowsCalculator',
-'Microsoft.Windows.Photos',
-'Microsoft.ScreenSketch',
-'Microsoft.WindowsStore',
-'Microsoft.StorePurchaseApp',
-'Microsoft.Windows.VoiceAccess'
+$packagePrefixes = @(
+    '7EE7776C.LinkedInforWindows',
+    'ACGMediaPlayer',
+    'ActiproSoftwareLLC',
+    'AD2F1837.HP',
+    'AdobeSystemsIncorporated.AdobePhotoshopExpress',
+    'Amazon.com.Amazon',
+    'AmazonVideo.PrimeVideo',
+    'AppleInc.AppleMusicWin',
+    'AppleInc.iTunes',
+    'AppUp.IntelManagementandSecurityStatus',
+    'Asphalt8',
+    'AutodeskSketchBook',
+    'BlipStudio',
+    'BookingApp',
+    'CaesarsSlots',
+    'Clipchamp.Clipchamp',
+    'COOKINGFEVER',
+    'CyberLinkMediaSuite',
+    'DellInc.Dell',
+    'Disney',
+    'DolbyLaboratories.DolbyAccess',
+    'DolbyLaboratories.DolbyDigitalPlusDecoderOEM',
+    'DrawboardPDF',
+    'Duolingo',
+    'E046963F.LenovoCompanion',
+    'EclipseManager',
+    'Facebook',
+    'FarmVille2',
+    'Fitbit',
+    'Flipboard',
+    'HiddenCity',
+    'HULULLC.HULUPLUS',
+    'iHeartRadio',
+    'Instagram',
+    'king.com.',
+    'LenovoCompanyLimited.LenovoVantageService',
+    'LiveWallpaper',
+    'MarchofEmpires',
+    'Microsoft.549981C3F5F10',
+    'Microsoft.Advertising.Xaml',
+    'Microsoft.ApplicationCompatibilityEnhancements',
+    'Microsoft.BingNews',
+    'Microsoft.BingSearch',
+    'Microsoft.BingWeather',
+    'Microsoft.Copilot',
+    'Microsoft.Copilot365',
+    'Microsoft.CrossDeviceExperienceHost',
+    'Microsoft.Edge.GameAssist',
+    'Microsoft.Flipgrid',
+    'Microsoft.GamingApp',
+    'Microsoft.GamingServices',
+    'Microsoft.GetHelp',
+    'Microsoft.Getstarted',
+    'Microsoft.M365Companions',
+    'Microsoft.Microsoft3DViewer',
+    'Microsoft.MicrosoftCopilot',
+    'Microsoft.MicrosoftEdgeDevToolsClient',
+    'Microsoft.MicrosoftJournal',
+    'Microsoft.MicrosoftOfficeHub',
+    'Microsoft.MicrosoftPowerBIForWindows',
+    'Microsoft.MicrosoftSolitaireCollection',
+    'Microsoft.MicrosoftStickyNotes',
+    'Microsoft.MicrosoftTeamsforSurfaceHub',
+    'Microsoft.MixedReality.Portal',
+    'Microsoft.MSPaint',
+    'Microsoft.NetworkSpeedTest',
+    'Microsoft.Office.Excel',
+    'Microsoft.Office.OneNote',
+    'Microsoft.Office.PowerPoint',
+    'Microsoft.Office.Sway',
+    'Microsoft.Office.Word',
+    'Microsoft.OfficePushNotificationUtility',
+    'Microsoft.OneDrive',
+    'Microsoft.OutlookForWindows',
+    'Microsoft.OutlookPWA',
+    'Microsoft.Paint',
+    'Microsoft.PCManager',
+    'Microsoft.People',
+    'Microsoft.PowerAutomateDesktop',
+    'Microsoft.ScreenSketch',
+    'Microsoft.SkypeApp',
+    'Microsoft.SkyDrive',
+    'microsoft.microsoftskydrive',
+    'Microsoft.StartExperiencesApp',
+    'Microsoft.StorePurchaseApp',
+    'Microsoft.Todos',
+    'Microsoft.Wallet',
+    'Microsoft.Whiteboard',
+    'Microsoft.WidgetsPlatformRuntime',
+    'Microsoft.Windows.Ai.Copilot.Provider',
+    'Microsoft.Windows.AIHub',
+    'Microsoft.Windows.AugLoop.CBS',
+    'Microsoft.Windows.Copilot',
+    'Microsoft.Windows.CrossDevice',
+    'Microsoft.Windows.DevHome',
+    'Microsoft.Windows.PeopleExperienceHost',
+    'Microsoft.Windows.Photos',
+    'Microsoft.Windows.SecureAssessmentBrowser',
+    'Microsoft.Windows.Teams',
+    'Microsoft.Windows.VoiceAccess',
+    'Microsoft.WindowsAlarms',
+    'Microsoft.WindowsCalculator',
+    'Microsoft.WindowsCamera',
+    'microsoft.windowscommunicationsapps',
+    'Microsoft.WindowsFeedbackHub',
+    'Microsoft.WindowsMaps',
+    'Microsoft.WindowsSoundRecorder',
+    'Microsoft.WindowsStore',
+    'Microsoft.WindowsTerminal',
+    'Microsoft.Xbox.TCUI',
+    'Microsoft.XboxApp',
+    'Microsoft.XboxGameOverlay',
+    'Microsoft.XboxGamingOverlay',
+    'Microsoft.XboxIdentityProvider',
+    'Microsoft.XboxSpeechToTextOverlay',
+    'Microsoft.YourPhone',
+    'Microsoft.ZuneMusic',
+    'Microsoft.ZuneVideo',
+    'MicrosoftCorporationII.Bing',
+    'MicrosoftCorporationII.MailforSurfaceHub',
+    'MicrosoftCorporationII.MicrosoftFamily',
+    'MicrosoftCorporationII.QuickAssist',
+    'MicrosoftTeams',
+    'MicrosoftWindows.Client.AIX',
+    'MicrosoftWindows.Client.Copilot',
+    'MicrosoftWindows.Client.CoreAI',
+    'MicrosoftWindows.Client.Photon',
+    'MicrosoftWindows.Client.WebExperience',
+    'MicrosoftWindows.CrossDevice',
+    'MicrosoftWindows.UndockedDevKit',
+    'MSCopilot',
+    'MSTeams',
+    'Netflix',
+    'NYTCrossword',
+    'OneCalendar',
+    'Pandora',
+    'PhototasticCollage',
+    'PicsArt',
+    'Plex',
+    'PolarrPhotoEditor',
+    'RoyalRevolt',
+    'Shazam',
+    'SlingTV',
+    'SpotifyAB.SpotifyMusic',
+    'TikTok',
+    'TuneInRadio',
+    'Twitter',
+    'Viber',
+    'WinZip',
+    'Wunderlist',
+    'XING'
+)
 
 $packagesToRemove = $packages | Where-Object {
     $packageName = $_
-    $packagePrefixes -contains ($packagePrefixes | Where-Object { $packageName -like "*$_*" })
+    ($packagePrefixes | Where-Object { $packageName -like "*$_*" } | Select-Object -First 1) -ne $null
 }
 foreach ($package in $packagesToRemove) {
     & 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Remove-ProvisionedAppxPackage' "/PackageName:$package"
@@ -272,10 +511,10 @@ foreach ($package in $packagesToRemove) {
 # -------------------------------------------------------------
 # REMOVE SPECIFIC SYSTEM PACKAGES (PAYLOAD COMPONENTS)
 # -------------------------------------------------------------
-Write-Output "Removing Specific System Component Payloads (CrossDevice, Xbox, GameOverlay, GamingUI, CaptureService)..."
+Write-Output "Removing Specific System Component Payloads (CrossDevice, Xbox, GameOverlay, GamingUI, CaptureService, AI/Recall/Copilot)..."
 $systemPackages = & 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Get-Packages' |
     ForEach-Object {
-        if ($_ -match 'Package Identity : (.*(?:crossdevice-webcam|Xbox|GamingOverlay|GameOverlay|gaming-ui|captureservice).*)') {
+        if ($_ -match 'Package Identity : (.*(?:crossdevice-webcam|Xbox|GamingOverlay|GameOverlay|gaming-ui|captureservice|Recall|Copilot|Client\.AIX|Client\.Photon|Cortana).*)') {
             $matches[1].Trim()
         }
     }
@@ -284,22 +523,29 @@ foreach ($sysPkg in $systemPackages) {
 }
 
 # -------------------------------------------------------------
-# REMOVE OPTIONAL FEATURES & CAPABILITIES (TINY11-RECIPE: XPS, LEGACY, WORKFOLDERS)
+# REMOVE OPTIONAL FEATURES & CAPABILITIES (TINY11 + FSOS-X R12H1)
 # -------------------------------------------------------------
-Write-Output "Removing Optional Capabilities (XPS, WordPad, Steps Recorder, Math Recognizer, WorkFolders)..."
-$capabilities = @('XPS.Viewer~~~~0.0.1.0', 'Microsoft.Windows.WordPad~~~~0.0.1.0', 'App.StepsRecorder~~~~0.0.1.0', 'MathRecognizer~~~~0.0.1.0')
-foreach ($cap in $capabilities) {
+Write-Output "Removing Optional Capabilities & Features (XPS, WordPad, Steps Recorder, Math Recognizer, IE, ISE, SMBDirect, WCF, WorkFolders)..."
+$installedCaps = & 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Get-Capabilities' |
+    ForEach-Object {
+        if ($_ -match 'Capability Identity : (.*(?:XPS\.Viewer|Microsoft\.Windows\.WordPad|App\.StepsRecorder|MathRecognizer|Browser\.InternetExplorer|Microsoft\.Windows\.PowerShell\.ISE).*)') {
+            $matches[1].Trim()
+        }
+    }
+foreach ($cap in $installedCaps) {
     & 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Remove-Capability' "/CapabilityName:$cap"
 }
-& 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Disable-Feature' '/FeatureName:WorkFolders-Client' '/Remove'
+foreach ($feat in @('WorkFolders-Client', 'SmbDirect', 'WCF-Services45', 'WCF-TCP-PortSharing45')) {
+    & 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Disable-Feature' "/FeatureName:$feat" '/NoRestart' 2>$null | Out-Null
+}
 # -------------------------------------------------------------
 
 # -------------------------------------------------------------
-# NUCLEAR OPTION: FORCE DELETE WINSXS COMPONENT PAYLOADS & PHYSICAL FILES
+# FORCE DELETE WINSXS COMPONENT PAYLOADS & PHYSICAL FILES (WEBVIEW2 PRESERVED)
 # -------------------------------------------------------------
-Write-Output "Nuking Game Bar, Xbox, Edge, OneDrive, and WinSxS Component Payloads..."
+Write-Output "Removing Game Bar, Xbox, Edge (keeping WebView2), OneDrive, AI/Copilot, Accessibility, and WinSxS Payloads..."
 
-# 1. Hancurkan Component Payload Game Bar langsung dari akar WinSxS (amd64 & wow64)
+# 1. WinSxS Game Bar / CaptureService / XboxGamingOverlay Payloads
 $winSxsPaths = @(
     "$ScratchDisk\scratchdir\Windows\WinSxS\*windows-gaming-ui-gamebar-component*",
     "$ScratchDisk\scratchdir\Windows\WinSxS\*captureservice*",
@@ -316,17 +562,36 @@ foreach ($path in $winSxsPaths) {
     }
 }
 
-# 2. Hancurkan Folder Aplikasi
+# 2. Application & Residual Folders (EdgeWebView intentionally preserved)
 $nukePaths = @(
     "$ScratchDisk\scratchdir\Program Files (x86)\Microsoft\Edge",
     "$ScratchDisk\scratchdir\Program Files (x86)\Microsoft\EdgeUpdate",
     "$ScratchDisk\scratchdir\Program Files (x86)\Microsoft\EdgeCore",
-    "$ScratchDisk\scratchdir\Program Files (x86)\Microsoft\EdgeWebView",
-    "$ScratchDisk\scratchdir\Windows\System32\Microsoft-Edge-Webview",
+    "$ScratchDisk\scratchdir\Program Files\Microsoft\Edge",
+    "$ScratchDisk\scratchdir\Program Files\Microsoft\EdgeUpdate",
+    "$ScratchDisk\scratchdir\Program Files\Microsoft\EdgeCore",
+    "$ScratchDisk\scratchdir\Program Files\Microsoft\Copilot",
+    "$ScratchDisk\scratchdir\Program Files (x86)\Microsoft\Copilot",
+    "$ScratchDisk\scratchdir\Program Files\Microsoft Copilot",
+    "$ScratchDisk\scratchdir\Program Files (x86)\Microsoft Copilot",
+    "$ScratchDisk\scratchdir\Program Files\WindowsApps\Microsoft.Copilot*",
+    "$ScratchDisk\scratchdir\Program Files\WindowsApps\Microsoft.Windows.Copilot*",
+    "$ScratchDisk\scratchdir\Program Files\WindowsApps\MicrosoftWindows.Client.Copilot*",
+    "$ScratchDisk\scratchdir\Program Files\WindowsApps\MicrosoftWindows.Client.AIX*",
+    "$ScratchDisk\scratchdir\Program Files\WindowsApps\MicrosoftWindows.Client.Photon*",
+    "$ScratchDisk\scratchdir\Program Files\WindowsApps\Microsoft.Windows.Ai.Copilot.Provider*",
+    "$ScratchDisk\scratchdir\Program Files\WindowsApps\MicrosoftWindows.CrossDevice*",
+    "$ScratchDisk\scratchdir\Windows\SystemApps\MicrosoftWindows.CrossDevice*",
     "$ScratchDisk\scratchdir\Program Files\WindowsApps\Microsoft.XboxGamingOverlay*",
     "$ScratchDisk\scratchdir\Program Files\WindowsApps\Microsoft.XboxGameOverlay*",
     "$ScratchDisk\scratchdir\Program Files\WindowsApps\Microsoft.GamingApp*",
-    "$ScratchDisk\scratchdir\Windows\SystemApps\Microsoft.XboxGameCallableUI*"
+    "$ScratchDisk\scratchdir\Windows\SystemApps\Microsoft.XboxGameCallableUI*",
+    "$ScratchDisk\scratchdir\Users\Default\AppData\Local\Microsoft\OneDrive",
+    "$ScratchDisk\scratchdir\Users\Default\OneDrive",
+    "$ScratchDisk\scratchdir\ProgramData\Microsoft OneDrive",
+    "$ScratchDisk\scratchdir\OneDriveTemp",
+    "$ScratchDisk\scratchdir\inetpub",
+    "$ScratchDisk\scratchdir\PerfLogs"
 )
 
 foreach ($path in $nukePaths) {
@@ -339,21 +604,62 @@ foreach ($path in $nukePaths) {
     }
 }
 
-# 3. Hancurkan File Sistem Eksekusi
+# 3. System Executables (OneDrive, GameBar/Capture, & Accessibility Binaries)
 $sysFiles = @(
-    "OneDriveSetup.exe", 
-    "bcastdvr.exe", 
-    "GameBarPresenceWriter.exe", 
-    "CaptureService.dll"
+    "$ScratchDisk\scratchdir\Windows\System32\OneDriveSetup.exe",
+    "$ScratchDisk\scratchdir\Windows\SysWOW64\OneDriveSetup.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\bcastdvr.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\GameBarPresenceWriter.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\CaptureService.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\Narrator.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\Magnify.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\osk.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\VoiceAccess.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\LiveCaptions.exe"
 )
 
-foreach ($file in $sysFiles) {
-    $target = "$ScratchDisk\scratchdir\Windows\System32\$file"
-    if (Test-Path $target) {
-        Write-Output "Force Deleting File: $file"
+foreach ($target in $sysFiles) {
+    if (Test-Path -LiteralPath $target) {
+        Write-Output "Force Deleting File: $target"
         & 'takeown' '/f' $target | Out-Null
         & 'icacls' $target '/grant' "$($adminGroup.Value):(F)" '/q' | Out-Null
-        Remove-Item -Path $target -Force -ErrorAction SilentlyContinue | Out-Null
+        Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue | Out-Null
+    }
+}
+
+# 4. Clean Start Menu Shortcuts (OneDrive, Edge, Store, Accessibility) & Broken WindowsApps Stubs
+$shortcutRoots = @(
+    "$ScratchDisk\scratchdir\ProgramData\Microsoft\Windows\Start Menu",
+    "$ScratchDisk\scratchdir\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu",
+    "$ScratchDisk\scratchdir\Users\Default\AppData\Local\Microsoft\Windows\WinX",
+    "$ScratchDisk\scratchdir\Users\Public\Desktop"
+)
+$shortcutPatterns = @(
+    '*Microsoft Edge*', '*OneDrive*', '*Microsoft Store*',
+    '*Magnifier*', '*Narrator*', '*On-Screen Keyboard*', '*On Screen Keyboard*',
+    '*Voice access*', '*Live captions*', '*Speech Recognition*'
+)
+foreach ($sRoot in $shortcutRoots) {
+    if (Test-Path -LiteralPath $sRoot) {
+        Get-ChildItem -LiteralPath $sRoot -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object {
+            $itemName = $_.Name
+            ($_.Extension -in @('.lnk', '.url', '.appref-ms')) -and
+            (($shortcutPatterns | Where-Object { $itemName -like $_ } | Select-Object -First 1) -ne $null)
+        } | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
+        }
+        Get-ChildItem -LiteralPath $sRoot -Recurse -Force -Directory -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ieq 'Accessibility' } | ForEach-Object {
+                if (-not (Get-ChildItem -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue)) {
+                    Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                }
+            }
+    }
+}
+foreach ($brokenStub in @('wordpad.exe', 'python.exe', 'python3.exe')) {
+    $stubPath = "$ScratchDisk\scratchdir\Users\Default\AppData\Local\Microsoft\WindowsApps\$brokenStub"
+    if (Test-Path -LiteralPath $stubPath) {
+        Remove-Item -LiteralPath $stubPath -Force -ErrorAction SilentlyContinue
     }
 }
 Write-Output "Removal complete!"
@@ -414,10 +720,13 @@ Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\BitLocker' 'PreventDeviceE
 Write-Output "Disabling Chat icon:"
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Windows Chat' 'ChatIcon' 'REG_DWORD' '3'
 Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'TaskbarMn' 'REG_DWORD' '0'
-Write-Output "Removing Edge related registries"
-Remove-RegistryValue "HKEY_LOCAL_MACHINE\zSOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge"
-Remove-RegistryValue "HKEY_LOCAL_MACHINE\zSOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge Update"
-Remove-RegistryValue "HKEY_LOCAL_MACHINE\zSOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft EdgeWebView"
+Write-Output "Removing Edge related registries (preserving EdgeWebView2):"
+Remove-RegistryValue "HKLM\zSOFTWARE\Microsoft\Edge"
+Remove-RegistryValue "HKLM\zSOFTWARE\WOW6432Node\Microsoft\Edge"
+Remove-RegistryValue "HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge"
+Remove-RegistryValue "HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge Update"
+Remove-RegistryValue "HKLM\zSOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge"
+Remove-RegistryValue "HKLM\zSOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Microsoft Edge Update"
 Write-Output "Disabling OneDrive folder backup"
 Set-RegistryValue "HKLM\zSOFTWARE\Policies\Microsoft\Windows\OneDrive" "DisableFileSyncNGSC" "REG_DWORD" "1"
 Write-Output "Disabling Telemetry:"
@@ -430,162 +739,826 @@ Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\InputPersonalization' 'Restri
 Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\InputPersonalization\TrainedDataStore' 'HarvestContacts' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Personalization\Settings' 'AcceptedPrivacyPolicy' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\DataCollection' 'AllowTelemetry' 'REG_DWORD' '0'
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\dmwappushservice' 'Start' 'REG_DWORD' '4'
+Set-ServiceStartup -name 'dmwappushservice' -start 4
 ## Prevents installation of DevHome and Outlook
 Write-Output "Prevents installation of DevHome and Outlook:"
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Orchestrator\UScheduler_Oobe\OutlookUpdate' 'workCompleted' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Orchestrator\UScheduler\OutlookUpdate' 'workCompleted' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Orchestrator\UScheduler\DevHomeUpdate' 'workCompleted' 'REG_DWORD' '1'
 Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe\OutlookUpdate'
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler\OutlookUpdate'
 Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe\DevHomeUpdate'
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler\DevHomeUpdate'
 Write-Output "Disabling Copilot"
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Edge' 'HubsSidebarEnabled' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Explorer' 'DisableSearchBoxSuggestions' 'REG_DWORD' '1'
 Write-Output "Prevents installation of Teams:"
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Teams' 'DisableInstallation' 'REG_DWORD' '1'
-Write-Output "Prevent installation of New Outlook":
+Write-Output "Prevent installation of New Outlook:"
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Windows Mail' 'PreventRun' 'REG_DWORD' '1'
 
 # ==============================================================
-# FSOS-X PLAYBOOK TWEAKS & CUSTOM SETTINGS START
+# FSOS-X R12H1 (v12.1) PLAYBOOK TWEAKS START (100% OFFLINE ISO BUILD)
+# Selected Profile:
+# - Browser: None (Pure Offline ISO)
+# - Strip: Remove Edge (keep WebView2), Bloatware, Xbox & Gamebar, Store, AI, OneDrive, Accessibility
+# - Privacy & Security: Harden Privacy Further, Disable Security Mitigations (keep Defender/SmartScreen & Hyper-V)
+# - Power & Services: Disable Power Saving (Desktop), Disable Printing, Wi-Fi, Bluetooth, Location, Auto Driver Updates (keep Storage Sense)
+# - Visuals & Shell: Disable Animations (keep Light Theme, Transparency, Stock Wallpaper, Win11 Layout)
+# - Extras (100% Offline): SetTimerResolution.exe (via HKLM Run) + FSOS AMD Gaming & Ultimate Performance Power Plans (offline hive inject)
 # ==============================================================
-Write-Output "Applying FSOS-X Playbook Tweaks, Recipe JSON, & User Custom Settings..."
+Write-Output "Applying FSOS-X R12H1 (v12.1) Playbook Tweaks..."
 
-# [Phase 2 & 3] Security Mitigations, Privacy, SmartScreen, Delivery Optimization
-# 1. Disable Security Mitigations (Spectre/Meltdown)
+# [1] Deprovisioned AppX Markers & Active Setup Cleanup (Prevent Re-provisioning)
+$deprovisionedFamilies = @(
+    '7EE7776C.LinkedInforWindows_w1wdnht996qgy',
+    'Clipchamp.Clipchamp_yxz26nhyzhsrt',
+    'Microsoft.549981C3F5F10_8wekyb3d8bbwe',
+    'Microsoft.Advertising.Xaml_8wekyb3d8bbwe',
+    'Microsoft.BingNews_8wekyb3d8bbwe',
+    'Microsoft.BingSearch_8wekyb3d8bbwe',
+    'Microsoft.BingWeather_8wekyb3d8bbwe',
+    'Microsoft.Copilot_8wekyb3d8bbwe',
+    'Microsoft.Copilot365_8wekyb3d8bbwe',
+    'Microsoft.Flipgrid_8wekyb3d8bbwe',
+    'Microsoft.GamingApp_8wekyb3d8bbwe',
+    'Microsoft.GetHelp_8wekyb3d8bbwe',
+    'Microsoft.Getstarted_8wekyb3d8bbwe',
+    'Microsoft.MicrosoftCopilot_8wekyb3d8bbwe',
+    'Microsoft.MicrosoftEdgeDevToolsClient_8wekyb3d8bbwe',
+    'Microsoft.MicrosoftOfficeHub_8wekyb3d8bbwe',
+    'Microsoft.MicrosoftPowerBIForWindows_8wekyb3d8bbwe',
+    'Microsoft.MicrosoftSolitaireCollection_8wekyb3d8bbwe',
+    'Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe',
+    'Microsoft.MicrosoftTeamsforSurfaceHub_8wekyb3d8bbwe',
+    'Microsoft.MixedReality.Portal_8wekyb3d8bbwe',
+    'Microsoft.MSPaint_8wekyb3d8bbwe',
+    'Microsoft.Office.Excel_8wekyb3d8bbwe',
+    'Microsoft.Office.PowerPoint_8wekyb3d8bbwe',
+    'Microsoft.Office.Word_8wekyb3d8bbwe',
+    'Microsoft.OneDrive_8wekyb3d8bbwe',
+    'Microsoft.OutlookForWindows_8wekyb3d8bbwe',
+    'Microsoft.OutlookPWA_8wekyb3d8bbwe',
+    'Microsoft.People_8wekyb3d8bbwe',
+    'Microsoft.PowerAutomateDesktop_8wekyb3d8bbwe',
+    'Microsoft.SkypeApp_kzf8qxf38zg5c',
+    'Microsoft.SkyDrive_8wekyb3d8bbwe',
+    'microsoft.microsoftskydrive_8wekyb3d8bbwe',
+    'Microsoft.StorePurchaseApp_8wekyb3d8bbwe',
+    'Microsoft.Todos_8wekyb3d8bbwe',
+    'Microsoft.WidgetsPlatformRuntime_8wekyb3d8bbwe',
+    'Microsoft.Windows.Ai.Copilot.Provider_cw5n1h2txyewy',
+    'Microsoft.Windows.Copilot_cw5n1h2txyewy',
+    'Microsoft.Windows.DevHome_8wekyb3d8bbwe',
+    'Microsoft.WindowsAlarms_8wekyb3d8bbwe',
+    'Microsoft.WindowsFeedbackHub_8wekyb3d8bbwe',
+    'Microsoft.WindowsMaps_8wekyb3d8bbwe',
+    'Microsoft.WindowsStore_8wekyb3d8bbwe',
+    'Microsoft.Xbox.TCUI_8wekyb3d8bbwe',
+    'Microsoft.XboxApp_8wekyb3d8bbwe',
+    'Microsoft.XboxGameCallableUI_cw5n1h2txyewy',
+    'Microsoft.XboxGamingOverlay_8wekyb3d8bbwe',
+    'Microsoft.XboxIdentityProvider_8wekyb3d8bbwe',
+    'Microsoft.XboxSpeechToTextOverlay_8wekyb3d8bbwe',
+    'Microsoft.YourPhone_8wekyb3d8bbwe',
+    'Microsoft.ZuneMusic_8wekyb3d8bbwe',
+    'Microsoft.ZuneVideo_8wekyb3d8bbwe',
+    'MicrosoftCorporationII.MailforSurfaceHub_8wekyb3d8bbwe',
+    'MicrosoftCorporationII.MicrosoftFamily_8wekyb3d8bbwe',
+    'MicrosoftCorporationII.QuickAssist_8wekyb3d8bbwe',
+    'MicrosoftWindows.Client.AIX_cw5n1h2txyewy',
+    'MicrosoftWindows.Client.Copilot_cw5n1h2txyewy',
+    'MicrosoftWindows.Client.WebExperience_cw5n1h2txyewy',
+    'MicrosoftWindows.CrossDevice_cw5n1h2txyewy',
+    'MSCopilot_8wekyb3d8bbwe'
+)
+foreach ($fam in $deprovisionedFamilies) {
+    Add-RegistryKey "HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\Deprovisioned\$fam"
+}
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\EndOfLife'
+
+foreach ($asRoot in @(
+    'Registry::HKEY_LOCAL_MACHINE\zSOFTWARE\Microsoft\Active Setup\Installed Components',
+    'Registry::HKEY_LOCAL_MACHINE\zSOFTWARE\WOW6432Node\Microsoft\Active Setup\Installed Components'
+)) {
+    if (Test-Path -LiteralPath $asRoot) {
+        Get-ChildItem -LiteralPath $asRoot -ErrorAction SilentlyContinue | ForEach-Object {
+            $compName = (Get-ItemProperty -Path $_.PSPath -Name '(default)' -ErrorAction SilentlyContinue).'(default)'
+            $stubPath = (Get-ItemProperty -Path $_.PSPath -Name 'StubPath' -ErrorAction SilentlyContinue).StubPath
+            if (($compName -and $compName -match 'MicrosoftEdge|Microsoft Edge|Edge Update|OneDrive') -or
+                ($stubPath -and $stubPath -match 'MicrosoftEdge|msedge|OneDrive')) {
+                Remove-ItemProperty -Path $_.PSPath -Name 'StubPath' -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
+}
+
+# [2] Windows Update Pause (R12H1 3650-Day Cap) & Auto Driver Updates Off
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'FlightSettingsMaxPauseDays' 'REG_DWORD' '3650'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseFeatureUpdatesStartTime' 'REG_SZ' '2025-01-01T00:00:00Z'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseFeatureUpdatesEndTime' 'REG_SZ' '2033-01-01T00:00:00Z'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseQualityUpdatesStartTime' 'REG_SZ' '2025-01-01T00:00:00Z'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseQualityUpdatesEndTime' 'REG_SZ' '2033-01-01T00:00:00Z'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseUpdatesStartTime' 'REG_SZ' '2025-01-01T00:00:00Z'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseUpdatesExpiryTime' 'REG_SZ' '2033-01-01T00:00:00Z'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'HideMCTLink' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'TrayIconVisibility' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'RestartNotificationsAllowed2' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe' 'BlockedOobeUpdaters' 'REG_SZ' '["MS_Outlook","MS_Copilot","MS_CopilotUpdate","MS_WindowsCopilot","MS_WindowsAIX","MS_WindowsPhoton","MS_DevHome"]'
+
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'UpdateNotificationLevel' 'REG_DWORD' '2'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'SetUpdateNotificationLevel' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'SetAllowOptionalContent' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'AllowOptionalContent' 'REG_DWORD' '3'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'AUPowerManagement' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'DeferFeatureUpdates' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'DeferFeatureUpdatesPeriodInDays' 'REG_DWORD' '365'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'ManagePreviewBuilds' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'ManagePreviewBuildsPolicyValue' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'TargetReleaseVersion' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAUAsDefaultShutdownOption' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAUAsDefaultShutdownOption' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAutoRebootWithLoggedOnUsers' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'AUOptions' 'REG_DWORD' '2'
+
+# Disable Auto Driver Updates (disable-auto-driver-updates)
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching' 'SearchOrderConfig' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching' 'DontSearchWindowsUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'ExcludeWUDriversInQualityUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'ExcludeWUDriversInQualityUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\current\device\Update' 'ExcludeWUDriversInQualityUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\default\Update' 'ExcludeWUDriversInQualityUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\default\Update\ExcludeWUDriversInQualityUpdate' 'value' 'REG_DWORD' '1'
+
+# [3] Remove Edge (Preserving WebView2), Store, OneDrive, Teams, AI & Xbox Policies
+# EdgeUpdate: block Edge browser reinstall while allowing WebView2 ({F3017226-FE2A-4295-8BDF-00C3A9A7E4C5})
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'InstallDefault' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'UpdateDefault' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'Install{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'Update{56EB18F8-B008-4CBD-B6D2-8C97FE7E9062}' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'Install{65C35B14-6C1D-4122-AC46-7148CC9D6497}' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'Update{65C35B14-6C1D-4122-AC46-7148CC9D6497}' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'Update{2CD8A007-E189-409D-A2C8-9AF4EF3C72AA}' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'Update{0D50BFEC-CD6A-4F9A-964C-C7416E3ACB10}' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'Install{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'Update{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'DoNotUpdateToEdgeWithChromium' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EdgeUpdate' 'CreateDesktopShortcutDefault' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\EdgeUpdate' 'DoNotUpdateToEdgeWithChromium' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\EdgeUpdate' 'IsEdgeStableUninstalled' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\WOW6432Node\Microsoft\EdgeUpdate' 'IsEdgeStableUninstalled' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\MicrosoftEdge\Main' 'AllowPrelaunch' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\OEM\MicrosoftEdge' 'AutoLaunchOnLogonBehavior' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' 'DisableEdgeDesktopShortcutCreation' 'REG_DWORD' '1'
+
+# Remove Store policies (remove-store)
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\PushNotifications' 'NoCloudApplicationNotification' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\WindowsStore' 'DisableOSUpgrade' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\WindowsStore' 'AutoDownload' 'REG_DWORD' '2'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\WindowsStore\WindowsUpdate' 'AutoDownload' 'REG_DWORD' '2'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'SettingsPageVisibility' 'REG_SZ' 'hide:maps;maps-downloadmaps;windowsinsider'
+
+# Remove OneDrive Explorer Pin & Run hooks (remove-onedrive)
+Remove-RegistryProperty 'HKLM\zDEFAULT\Software\Microsoft\Windows\CurrentVersion\Run' 'OneDriveSetup'
+Remove-RegistryProperty 'HKLM\zDEFAULT\Software\Microsoft\Windows\CurrentVersion\Run' 'OneDrive'
+Remove-RegistryProperty 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Run' 'OneDriveSetup'
+Remove-RegistryProperty 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Run' 'OneDrive'
+Remove-RegistryProperty 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\RunOnce' 'OneDriveSetup'
+Remove-RegistryProperty 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\RunOnce' 'OneDrive'
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{018D5C66-4533-4307-9B53-224DE2ED1FE6}'
+Remove-RegistryValue 'HKLM\zSOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{018D5C66-4533-4307-9B53-224DE2ED1FE6}'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}' 'System.IsPinnedToNameSpaceTree' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\WOW6432Node\Classes\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}' 'System.IsPinnedToNameSpaceTree' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Classes\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}' 'System.IsPinnedToNameSpaceTree' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Classes\Wow6432Node\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}' 'System.IsPinnedToNameSpaceTree' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zDEFAULT\Software\Classes\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}' 'System.IsPinnedToNameSpaceTree' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zDEFAULT\Software\Classes\Wow6432Node\CLSID\{018D5C66-4533-4307-9B53-224DE2ED1FE6}' 'System.IsPinnedToNameSpaceTree' 'REG_DWORD' '0'
+
+# Remove Bloat / Teams / MeetNow (remove-bloat)
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Office\16.0\Teams' 'PreventInstallationFromMsi' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Office\16.0\common\officeupdate' 'preventteamsinstall' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Office\Teams' 'PreventInstallationFromMsi' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Office\Outlook\Addins\TeamsAddin.FastConnect' 'LoadBehavior' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\WOW6432Node\Microsoft\Office\Outlook\Addins\TeamsAddin.FastConnect' 'LoadBehavior' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Office\Outlook\Addins\TeamsAddin.FastConnect' 'LoadBehavior' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zDEFAULT\SOFTWARE\Microsoft\Office\Outlook\Addins\TeamsAddin.FastConnect' 'LoadBehavior' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'HideSCAMeetNow' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'HideSCAMeetNow' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zDEFAULT\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'HideSCAMeetNow' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Communications' 'ConfigureChatAutoInstall' 'REG_DWORD' '0'
+
+# Remove AI: Copilot, Recall, Cortana & Notepad AI (remove-ai)
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' 'TurnOffWindowsCopilot' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsCopilot' 'DisableAIDataAnalysis' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'DisableAIDataAnalysis' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\current\device\WindowsAI' 'TurnOffWindowsCopilot' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\current\device\WindowsAI' 'DisableAIDataAnalysis' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'DisableCopilotAI' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'DisableAIDataAnalysis' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\WindowsNotepad' 'DisableAIFeatures' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\WindowsNotepad' 'DisableWritingTools' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\WindowsNotepad' 'DisableAIFeaturesInNotepad' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Office\16.0\Common\OfficeUpdate' 'preventcopilotinstall' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\Shell\Copilot\BingChat' 'IsUserEligible' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zDEFAULT\Software\Microsoft\Windows\Shell\Copilot\BingChat' 'IsUserEligible' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings' 'AutoOpenCopilotLargeScreens' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zDEFAULT\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings' 'AutoOpenCopilotLargeScreens' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'ShowCortanaButton' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Search' 'CanCortanaBeEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Search' 'CortanaEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Search' 'CortanaConsent' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Search' 'CortanaEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Search' 'CortanaInAmbientMode' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\default\Experience\AllowCortana' 'value' 'REG_DWORD' '0'
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe\CopilotUpdate'
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler\CopilotUpdate'
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe\MicrosoftWindowsClientAIXUpdate'
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler\MicrosoftWindowsClientAIXUpdate'
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe\MicrosoftWindowsClientCopilotUpdate'
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler\MicrosoftWindowsClientCopilotUpdate'
+
+# Remove Xbox & Game Bar + Silent Kill URL Protocols (remove-xbox)
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\GameDVR' 'AllowGameDVR' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\System\GameConfigStore' 'GameDVR_Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zDEFAULT\System\GameConfigStore' 'GameDVR_Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR' 'AppCaptureEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'CursorCaptureEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'AudioCaptureEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\GameDVR' 'MicrophoneCaptureEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\GameBar' 'ShowStartupPanel' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\GameBar' 'UseNexusForGameBarEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\GameBar' 'GamePanelStartupTipIndex' 'REG_DWORD' '3'
+
+Write-Output "Nullifying ms-gamebar, ms-gamebarservices & ms-gamingoverlay URL Protocols..."
+foreach ($proto in @('ms-gamebar', 'ms-gamebarservices', 'ms-gamingoverlay')) {
+    Set-RegistryDefaultValue "HKLM\zSOFTWARE\Classes\$proto" 'REG_SZ' "URL:$proto"
+    Set-RegistryValue "HKLM\zSOFTWARE\Classes\$proto" 'URL Protocol' 'REG_SZ' ''
+    Set-RegistryValue "HKLM\zSOFTWARE\Classes\$proto" 'NoOpenWith' 'REG_SZ' ''
+    Set-RegistryDefaultValue "HKLM\zSOFTWARE\Classes\$proto\shell\open\command" 'REG_SZ' '"C:\Windows\System32\systray.exe"'
+}
+
+# [4] Disable Security Mitigations (Spectre/Meltdown, VBS/Core Isolation, IOMMU — Hyper-V & Defender/SmartScreen preserved)
 Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\Memory Management' 'FeatureSettingsOverride' 'REG_DWORD' '3'
 Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\Memory Management' 'FeatureSettingsOverrideMask' 'REG_DWORD' '3'
-# 2. Disable SmartScreen
-Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\System' 'EnableSmartScreen' 'REG_DWORD' '0'
-# 3. Disable Delivery Optimization (Phase 6)
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\DoSvc' 'Start' 'REG_DWORD' '4'
-# 4. Disable Cortana (Phase 3)
-Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Windows Search' 'AllowCortana' 'REG_DWORD' '0'
-# 5. Disable Cloud Sync & Activity History (Phase 3)
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\GraphicsDrivers' 'IOMMUFlags' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\CI\Config' 'VulnerableDriverBlocklistEnable' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\DeviceGuard' 'EnableVirtualizationBasedSecurity' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\DeviceGuard' 'HyperVVirtualizationBasedSecurityOptout' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\DeviceGuard' 'RequirePlatformSecurityFeatures' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\DeviceGuard' 'LsaCfgFlags' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\DeviceGuard' 'ConfigureSystemGuardLaunch' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'WasEnabledBy' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\DeviceGuard\Scenarios\CredentialGuard' 'Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\DeviceGuard\Scenarios\SystemGuard' 'Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Lsa' 'LsaCfgFlags' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\DeviceGuard' 'EnableVirtualizationBasedSecurity' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\DeviceGuard' 'RequirePlatformSecurityFeatures' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\DeviceGuard' 'LsaCfgFlags' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\DeviceGuard' 'HypervisorEnforcedCodeIntegrity' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity' 'Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\DeviceGuard\Scenarios\CredentialGuard' 'Enabled' 'REG_DWORD' '0'
+# Offline System Process Mitigations & SEHOP Off (CFG preserved at system default)
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\kernel' 'DisableExceptionChainValidation' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\kernel' 'MitigationOptions' 'REG_BINARY' '000222022200220000000000000000000000000000000000'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\kernel' 'MitigationAuditOptions' 'REG_BINARY' '000000000000000000000000000000000000000000000000'
+
+# [5] Phase 4 Gaming, Latency, Input Queue, 1:1 Mouse Curve & Power Saving Off (Desktop)
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control' 'SvcHostSplitThresholdInKB' 'REG_DWORD' '4294967295'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control' 'WaitToKillServiceTimeout' 'REG_SZ' '2000'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\AppCompat' 'AllowTelemetry' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\FTH' 'Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\Memory Management' 'DisablePagingExecutive' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\kernel' 'GlobalTimerResolutionRequests' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\kernel' 'SerializeTimerExpiration' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\kernel' 'EnableWerUserReporting' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\kernel' 'PowerOffFrozenProcessors' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\Power' 'HiberbootEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\FileSystem' 'NtfsDisableLastAccessUpdate' 'REG_DWORD' '2147483649'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\FileSystem' 'NtfsDisable8dot3NameCreation' 'REG_DWORD' '1'
+
+# Disable Superfetch Event Channels & Lower Background Process Priorities
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels\Microsoft-Windows-Superfetch/StoreLog' 'Enable' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels\Microsoft-Windows-Superfetch/Main' 'Enable' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\WINEVT\Channels\Microsoft-Windows-Superfetch/PfApLog' 'Enable' 'REG_DWORD' '0'
+foreach ($bgExe in @('fontdrvhost.exe', 'sppsvc.exe', 'sihost.exe')) {
+    Set-RegistryValue "HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$bgExe\PerfOptions" 'CpuPriorityClass' 'REG_DWORD' '1'
+    Set-RegistryValue "HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\$bgExe\PerfOptions" 'IoPriority' 'REG_DWORD' '0'
+}
+
+# Network, Multimedia, Audio Ducking & GPU TDR / Stock FSO
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\Tcpip\Parameters' 'MaxUserPort' 'REG_DWORD' '65534'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\AFD\Parameters' 'DynamicSendBufferDisable' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\AFD\Parameters' 'FastSendDatagramThreshold' 'REG_DWORD' '1500'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\LanmanWorkstation\Parameters' 'DisableBandwidthThrottling' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\NDIS\Parameters' 'EnableNicAutoPowerSaverInSleepStudy' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' 'SystemResponsiveness' 'REG_DWORD' '10'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Multimedia\Audio' 'UserDuckingPreference' 'REG_DWORD' '3'
+Set-RegistryValue 'HKLM\zDEFAULT\Software\Microsoft\Multimedia\Audio' 'UserDuckingPreference' 'REG_DWORD' '3'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\GraphicsDrivers' 'TdrDelay' 'REG_DWORD' '10'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\GraphicsDrivers' 'TdrDdiDelay' 'REG_DWORD' '10'
+Remove-RegistryProperty 'HKLM\zSYSTEM\ControlSet001\Control\GraphicsDrivers' 'DisableOverlays'
+foreach ($hive in @('HKLM\zNTUSER', 'HKLM\zDEFAULT')) {
+    Set-RegistryValue "$hive\System\GameConfigStore" 'GameDVR_FSEBehaviorMode' 'REG_DWORD' '2'
+    Set-RegistryValue "$hive\System\GameConfigStore" 'GameDVR_DXGIHonorFSEWindowsCompatible' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\System\GameConfigStore" 'GameDVR_HonorUserFSEBehaviorMode' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\System\GameConfigStore" 'GameDVR_EFSEFeatureFlags' 'REG_DWORD' '0'
+    Remove-RegistryProperty "$hive\System\GameConfigStore" 'GameDVR_FSEBehavior'
+}
+
+# CPU & USB PowerSettings Unhide, Offline Power Plans (FSOS AMD Gaming + Ultimate Performance) & Power Saving Off
+foreach ($subGuid in @('ea062031-0e34-4ff1-9b6d-eb1059334028', '5d76a2ca-e8c0-402f-a133-2158492d58ad', '2430ab6f-a520-44a2-9601-f7f23b5134b1', '0cc5b647-c1df-4637-891a-dec35c318583')) {
+    Set-RegistryValue "HKLM\zSYSTEM\ControlSet001\Control\Power\PowerSettings\54533251-82be-4824-96c1-47b60b740d00\$subGuid" 'Attributes' 'REG_DWORD' '0'
+}
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Power\PowerSettings\2a737441-1930-4402-8d77-b2bebba308a3\48e6b7a6-50f5-4782-a5d4-53bb8f07e226' 'Attributes' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Power' 'HibernateEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Power' 'HibernateEnabledDefault' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Power' 'SleepStudyDisabled' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Power' 'CoalescingFlushInterval' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Power' 'EnergyEstimationEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Power' 'CoalescingTimerInterval' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Power' 'DeepIoCoalescingEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\stornvme\Parameters\Device' 'DisableDSTThrottle' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\stornvme\Parameters\Device' 'IdlePowerMode' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\EnergyRecommendations\Settings\EnergyRecommendations' 'ShowRecommendations' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Energy\EnergySaverState' 'EnergySaverState' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\Security\EnergySaver' 'EnergyRecommendations' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zDEFAULT\Software\Microsoft\Windows\Security\EnergySaver' 'EnergyRecommendations' 'REG_DWORD' '0'
+
+# Inject FSOS AMD Gaming Power Plan (power-amd.pow) & Activate Ultimate Performance 100% Offline
+$powerSchemesKey        = 'HKLM\zSYSTEM\ControlSet001\Control\Power\User\PowerSchemes'
+$defaultPowerSchemesKey = 'HKLM\zSYSTEM\ControlSet001\Control\Power\User\Default\PowerSchemes'
+$amdPowerGuid           = 'e4c7a13f-5b9d-42a0-9e61-3a3f620460bc'
+$ultimatePowerGuid      = 'e9a42b02-d5df-448d-aa00-03f14749eb61'
+$highPerfPowerGuid      = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+
+$sourcePowFile = "$PSScriptRoot\FSOS\power-amd.pow"
+if (Test-Path -LiteralPath $sourcePowFile) {
+    $tempPowHive = "$ScratchDisk\power-amd-offline.tmp.pow"
+    Copy-Item -LiteralPath $sourcePowFile -Destination $tempPowHive -Force
+    & 'reg' 'load' 'HKLM\zPOW' $tempPowHive 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        & 'reg' 'copy' 'HKLM\zPOW' "$powerSchemesKey\$amdPowerGuid" '/s' '/f' 2>$null | Out-Null
+        Set-RegistryValue "$powerSchemesKey\$amdPowerGuid" 'FriendlyName' 'REG_EXPAND_SZ' 'FSOS AMD Gaming'
+        Set-RegistryValue "$powerSchemesKey\$amdPowerGuid" 'Description' 'REG_EXPAND_SZ' 'FrameSync Labs AMD gaming power profile'
+        [gc]::Collect()
+        & 'reg' 'unload' 'HKLM\zPOW' 2>$null | Out-Null
+        Write-Output "Injected FSOS AMD Gaming power plan offline into SYSTEM hive."
+    }
+    Remove-Item -Path "$tempPowHive*" -Force -ErrorAction SilentlyContinue
+}
+
+$ultUserReg    = "Registry::HKEY_LOCAL_MACHINE\zSYSTEM\ControlSet001\Control\Power\User\PowerSchemes\$ultimatePowerGuid"
+$ultDefaultReg = "Registry::HKEY_LOCAL_MACHINE\zSYSTEM\ControlSet001\Control\Power\User\Default\PowerSchemes\$ultimatePowerGuid"
+if ((-not (Test-Path -LiteralPath $ultUserReg)) -and (Test-Path -LiteralPath $ultDefaultReg)) {
+    & 'reg' 'copy' "$defaultPowerSchemesKey\$ultimatePowerGuid" "$powerSchemesKey\$ultimatePowerGuid" '/s' '/f' 2>$null | Out-Null
+}
+if (Test-Path -LiteralPath $ultUserReg) {
+    Set-RegistryValue $powerSchemesKey 'ActivePowerScheme' 'REG_SZ' $ultimatePowerGuid
+    Set-RegistryValue $defaultPowerSchemesKey 'ActivePowerScheme' 'REG_SZ' $ultimatePowerGuid
+    Write-Output "Activated Ultimate Performance power scheme offline."
+} else {
+    Set-RegistryValue $powerSchemesKey 'ActivePowerScheme' 'REG_SZ' $highPerfPowerGuid
+    Set-RegistryValue $defaultPowerSchemesKey 'ActivePowerScheme' 'REG_SZ' $highPerfPowerGuid
+    Write-Output "Activated High Performance power scheme offline."
+}
+
+# Disable USB Selective Suspend (AC=0, DC=0) across all offline Power Schemes
+foreach ($schemeBase in @($powerSchemesKey, $defaultPowerSchemesKey)) {
+    foreach ($sGuid in @($ultimatePowerGuid, $highPerfPowerGuid, '381b4222-f694-41f0-9685-ff5bb260df2e', $amdPowerGuid)) {
+        $schemeReg = 'Registry::' + ($schemeBase -replace '^HKLM\\', 'HKEY_LOCAL_MACHINE\') + "\$sGuid"
+        if (Test-Path -LiteralPath $schemeReg) {
+            $usbSubKey = "$schemeBase\$sGuid\2a737441-1930-4402-8d77-b2bebba308a3\48e6b7a6-50f5-4782-a5d4-53bb8f07e226"
+            Set-RegistryValue $usbSubKey 'ACSettingIndex' 'REG_DWORD' '0'
+            Set-RegistryValue $usbSubKey 'DCSettingIndex' 'REG_DWORD' '0'
+        }
+    }
+}
+
+# Stage SetTimerResolution.exe (0.5ms) Offline & Register Auto-Start via HKLM Run
+$timerSourceExe = "$PSScriptRoot\FSOS\SetTimerResolution.exe"
+if (Test-Path -LiteralPath $timerSourceExe) {
+    $wimTimerDir = "$ScratchDisk\scratchdir\Windows\FSOS\Tools"
+    New-Item -ItemType Directory -Path $wimTimerDir -Force | Out-Null
+    Copy-Item -LiteralPath $timerSourceExe -Destination "$wimTimerDir\SetTimerResolution.exe" -Force
+    Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Run' 'FSOSTimerResolution' 'REG_SZ' '"C:\Windows\FSOS\Tools\SetTimerResolution.exe" --resolution 5000 --no-console'
+    Write-Output "Embedded SetTimerResolution.exe (0.5ms) offline via HKLM Run."
+}
+
+# R12H1 Input Queue (100), Win32PrioritySeparation (2) & 1:1 Linear Mouse Curve
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\mouclass\Parameters' 'MouseDataQueueSize' 'REG_DWORD' '100'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\kbdclass\Parameters' 'KeyboardDataQueueSize' 'REG_DWORD' '100'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\PriorityControl' 'Win32PrioritySeparation' 'REG_DWORD' '2'
+foreach ($hive in @('HKLM\zNTUSER', 'HKLM\zDEFAULT')) {
+    Set-RegistryValue "$hive\Control Panel\Mouse" 'DoubleClickSpeed' 'REG_SZ' '480'
+    Set-RegistryValue "$hive\Control Panel\Mouse" 'MouseSpeed' 'REG_SZ' '0'
+    Set-RegistryValue "$hive\Control Panel\Mouse" 'MouseThreshold1' 'REG_SZ' '0'
+    Set-RegistryValue "$hive\Control Panel\Mouse" 'MouseThreshold2' 'REG_SZ' '0'
+    Set-RegistryValue "$hive\Control Panel\Mouse" 'MouseTrails' 'REG_SZ' '0'
+    Set-RegistryValue "$hive\Control Panel\Mouse" 'MouseAccel' 'REG_SZ' '0'
+    Set-RegistryValue "$hive\Control Panel\Mouse" 'Beep' 'REG_SZ' 'No'
+    Set-RegistryValue "$hive\Control Panel\Mouse" 'SnapToDefaultButton' 'REG_SZ' '0'
+    Set-RegistryValue "$hive\Control Panel\Mouse" 'ActiveWindowTracking' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Control Panel\Mouse" 'SmoothMouseXCurve' 'REG_BINARY' '0000000000000000c0cc0c0000000000809919000000000040662600000000000033330000000000'
+    Set-RegistryValue "$hive\Control Panel\Mouse" 'SmoothMouseYCurve' 'REG_BINARY' '0000000000000000000038000000000000007000000000000000a800000000000000e00000000000'
+    Set-RegistryValue "$hive\Control Panel\Desktop" 'MenuShowDelay' 'REG_SZ' '1'
+    Set-RegistryValue "$hive\Control Panel\Desktop" 'ScreenSaveActive' 'REG_SZ' '0'
+    Set-RegistryValue "$hive\Control Panel\Desktop" 'ScreenSaveTimeOut' 'REG_SZ' '0'
+    Set-RegistryValue "$hive\Control Panel\Desktop" 'JPEGImportQuality' 'REG_DWORD' '100'
+    Set-RegistryValue "$hive\Control Panel\Desktop" 'WaitToKillAppTimeOut' 'REG_SZ' '2000'
+    Set-RegistryValue "$hive\Control Panel\Desktop" 'HungAppTimeout' 'REG_SZ' '2000'
+    Set-RegistryValue "$hive\Control Panel\Desktop" 'AutoEndTasks' 'REG_SZ' '1'
+    Set-RegistryValue "$hive\Control Panel\Desktop" 'FontSmoothing' 'REG_SZ' '2'
+    Remove-RegistryProperty "$hive\Control Panel\Desktop" 'SCRNSAVE.EXE'
+}
+Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Sound' 'Beep' 'REG_SZ' 'no'
+
+# [6] Disable Animations while Preserving ClearType, Thumbnails, Light Mode & Transparency (fs-noanimations)
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' 'VisualFXSetting' 'REG_DWORD' '3'
+Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Desktop' 'UserPreferencesMask' 'REG_BINARY' '9032038010000000'
+Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Desktop' 'DragFullWindows' 'REG_SZ' '1'
+Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Desktop\WindowMetrics' 'MinAnimate' 'REG_SZ' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Personalization\Desktop Slideshow' 'AnimationDuration' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\DWM' 'AlwaysHibernateThumbnails' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\DWM' 'EnableAeroPeek' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'IconsOnly' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'ListviewShadow' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'ListviewAlphaSelect' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'TaskbarAnimations' 'REG_DWORD' '0'
+foreach ($vfxOn in @('FontSmoothing', 'DragFullWindows', 'ListviewShadow', 'ThumbnailsOrIcon')) {
+    Set-RegistryValue "HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects\$vfxOn" 'DefaultValue' 'REG_DWORD' '1'
+}
+foreach ($vfxOff in @('TooltipAnimation', 'DropShadow', 'ListBoxSmoothScrolling', 'SelectionFade', 'ControlAnimations', 'CursorShadow', 'ListviewAlphaSelect', 'MenuAnimation', 'TaskbarAnimations', 'AnimateMinMax', 'DWMSaveThumbnailEnabled', 'ComboBoxAnimation', 'DWMAeroPeekEnabled')) {
+    Set-RegistryValue "HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects\$vfxOff" 'DefaultValue' 'REG_DWORD' '0'
+}
+
+# [7] Phase 3, 6 & 7: Extended Privacy Hardening (fs-privacy), Location, Wi-Fi & Bluetooth Consent
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System' 'EnableFirstLogonAnimation' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsMitigation' 'UserPreference' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\MdmCommon\SettingValues' 'LocationSyncEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy' 'HasAccepted' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Speech_OneCore\Preferences' 'ModelDownloadAllowed' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Speech_OneCore\Preferences' 'VoiceActivationDefaultOn' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Speech_OneCore\Preferences' 'VoiceActivationEnableAboveLockscreen' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\AdvertisingInfo' 'Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Device Metadata' 'PreventDeviceMetadataFromNetwork' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Diagnostics\DiagTrack\EventTranscriptKey' 'EnableEventTranscript' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\CrashControl' 'AutoReboot' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\CrashControl\StorageTelemetry' 'DeviceDumpEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Remote Assistance' 'fAllowToGetHelp' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\SoftwareProtectionPlatform\Activation' 'Manual' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows NT\CurrentVersion\Software Protection Platform' 'NoGenTicket' 'REG_DWORD' '1'
+foreach ($logger in @('Diagtrack-Listener', 'SQMLogger', 'CloudExperienceHostOOBE')) {
+    Set-RegistryValue "HKLM\zSYSTEM\ControlSet001\Control\WMI\Autologger\$logger" 'Start' 'REG_DWORD' '0'
+}
+foreach ($fwProfile in @('DomainProfile', 'PublicProfile', 'StandardProfile')) {
+    Set-RegistryValue "HKLM\zSYSTEM\ControlSet001\Services\SharedAccess\Parameters\FirewallPolicy\$fwProfile" 'DisableNotifications' 'REG_DWORD' '1'
+}
+
+# IFEO Telemetry & CrossDeviceResume Killers, Experimentation, CEIP, WER, Insider & Activity Feed (fs-privacy)
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\CompatTelRunner.exe' 'Debugger' 'REG_SZ' '%SYSTEMROOT%\System32\taskkill.exe'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\DeviceCensus.exe' 'Debugger' 'REG_SZ' '%SYSTEMROOT%\System32\taskkill.exe'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\CrossDeviceResume.exe' 'Debugger' 'REG_SZ' '%SYSTEMROOT%\System32\systray.exe'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\default\System\AllowExperimentation' 'value' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\PreviewBuilds' 'EnableExperimentation' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\PreviewBuilds' 'AllowBuildPreview' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\PreviewBuilds' 'EnableConfigFlighting' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsSelfHost\UI\Visibility' 'HideInsiderPage' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\SQMClient\Windows' 'CEIPEnable' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\SQMClient\Windows' 'CEIPEnable' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\SQMClient' 'UploadDisableFlag' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\UnattendSettings\SQMClient' 'CEIPEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Internet Explorer\SQM' 'DisableCustomerImprovementProgram' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Messenger\Client' 'CEIP' 'REG_DWORD' '2'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Policies\Microsoft\Messenger\Client' 'CEIP' 'REG_DWORD' '2'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\EventViewer' 'MicrosoftEventVwrDisableLinks' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Windows Error Reporting' 'Disabled' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\Windows Error Reporting' 'Disabled' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\Windows Error Reporting' 'LoggingDisabled' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\Windows Error Reporting' 'DontSendAdditionalData' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\Windows Error Reporting\Consent' 'DefaultOverrideBehavior' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\Windows Error Reporting\Consent' 'DefaultConsent' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\TabletPC' 'PreventHandwritingDataSharing' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\HandwritingErrorReports' 'PreventHandwritingErrorReports' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\System' 'EnableActivityFeed' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\System' 'PublishUserActivities' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\System' 'UploadUserActivities' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\System' 'AllowOnlineTips' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\System' 'DisableLockScreenAppNotifications' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\OOBE' 'DisableVoice' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Input\TIPC' 'Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Input\Settings' 'EnableHwkbAutocorrection' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Input\Settings' 'EnableHwkbTextPrediction' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Input\Settings' 'InsightsEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Input\Settings' 'MultilingualEnabled' 'REG_DWORD' '0'
 
-# [Phase 4] Gaming Optimized Tweaks (Input Lag, Network, Power)
-# 6. Disable Hibernation
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Power' 'HibernateEnabled' 'REG_DWORD' '0'
-# 7. Disable Network Throttling for Gaming
-Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' 'NetworkThrottlingIndex' 'REG_DWORD' '4294967295'
-Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile' 'SystemResponsiveness' 'REG_DWORD' '0'
-# 8. Optimize Win32PrioritySeparation
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\PriorityControl' 'Win32PrioritySeparation' 'REG_DWORD' '38'
-# 9. Reduce Mouse & Keyboard Data Queue Size (Lower Input Lag)
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\mouclass\Parameters' 'MouseDataQueueSize' 'REG_DWORD' '20'
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\kbdclass\Parameters' 'KeyboardDataQueueSize' 'REG_DWORD' '20'
+# Delivery Optimization P2P Off
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Settings' 'DownloadMode' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Config' 'DODownloadMode' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Config' 'DownloadMode_BackCompat' 'REG_DWORD' '0'
 
-# [Phase 5] UI & Visuals (Dark Mode, Transparency, Animations)
-# 10. Enable Dark Mode
-Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'AppsUseLightTheme' 'REG_DWORD' '0'
-Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'SystemUsesLightTheme' 'REG_DWORD' '0'
-# 11. Disable Transparency
-Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize' 'EnableTransparency' 'REG_DWORD' '0'
-# 12. Best Performance Visuals (Disable Animations)
-Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects' 'VisualFXSetting' 'REG_DWORD' '2'
+# CrossDeviceResume (CDR) & Phone Link Off
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\default\Connectivity\DisableCrossDeviceResume' 'value' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\FeatureManagement\Overrides\14\3895955085' 'EnabledStateOptions' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\FeatureManagement\Overrides\14\3895955085' 'EnabledState' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\FeatureManagement\Overrides\8\1387020943' 'EnabledState' 'REG_DWORD' '1'
 
-# [User Custom Requests] Specific Services, Accessibilities & Compatibility
-# 13. Disable Printing (Print Spooler)
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\Spooler' 'Start' 'REG_DWORD' '4'
-# 14. Disable Wi-Fi (WLAN AutoConfig)
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\WlanSvc' 'Start' 'REG_DWORD' '4'
-# 15. Disable Storage Sense
-Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\StorageSense\Parameters\StoragePolicy' '01' 'REG_DWORD' '0'
-# 16. Disable Location Services
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\lfsvc' 'Start' 'REG_DWORD' '4'
+# Per-User & Default Hive Telemetry, Search, Sync, Notifications & CDR
+foreach ($hive in @('HKLM\zNTUSER', 'HKLM\zDEFAULT')) {
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications" 'GlobalUserDisabled' 'REG_DWORD' '1'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Search" 'BackgroundAppGlobalToggle' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Search" 'BingSearchEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Search" 'DeviceHistoryEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Search" 'HistoryViewEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Search" 'DisableSearchBoxSuggestions' 'REG_DWORD' '1'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Search" 'VoiceShortcut' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Search" 'SearchboxTaskbarMode' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\SearchSettings" 'IsDynamicSearchBoxEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\SearchSettings" 'SafeSearchMode' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\SearchSettings" 'IsAADCloudSearchEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\SearchSettings" 'IsMSACloudSearchEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\SearchSettings" 'IsDeviceSearchHistoryEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\SearchSettings" 'IsMSFTSearchFeedEnabled' 'REG_DWORD' '1'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\SearchSettings" 'IsMSFTCloudSearchEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Feeds" 'ShellFeedsTaskbarViewMode' 'REG_DWORD' '2'
+    Set-RegistryValue "$hive\Software\Microsoft\Siuf\Rules" 'NumberOfSIUFInPeriod' 'REG_DWORD' '0'
+    Remove-RegistryProperty "$hive\Software\Microsoft\Siuf\Rules" 'PeriodInNanoSeconds'
+    Set-RegistryValue "$hive\Control Panel\International\User Profile" 'HttpAcceptLanguageOptOut' 'REG_DWORD' '1'
+    Set-RegistryValue "$hive\Software\Microsoft\Speech_OneCore\Settings\OnlineSpeechPrivacy" 'HasAccepted' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Speech_OneCore\Settings\VoiceActivation" 'UserPreferenceForAllApps' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Personalization\Settings" 'AcceptedPrivacyPolicy' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\UserProfileEngagement" 'ScoobeSystemSettingEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\PushNotifications" 'ToastEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" 'NOC_GLOBAL_SETTING_TOASTS_ENABLED' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" 'NOC_GLOBAL_SETTING_BADGE_ENABLED' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" 'NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" 'NOC_GLOBAL_SETTING_SHOW_IN_SETTINGS' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" 'ShowInSettings' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\SystemSettings\AccountNotifications" 'EnableAccountNotifications' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume" 'Enabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" 'IsResumeAllowed' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\CrossDeviceResume\Configuration" 'IsOneDriveResumeAllowed' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\CDP" 'CdpSessionUserAuthzPolicy' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\CDP" 'NearShareChannelUserAuthzPolicy' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\CDP" 'RomeSdkChannelUserAuthzPolicy' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\CDP" 'DragTrayEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Environment" 'DOTNET_CLI_TELEMETRY_OPTOUT' 'REG_SZ' '1'
+    Set-RegistryValue "$hive\Environment" 'POWERSHELL_TELEMETRY_OPTOUT' 'REG_SZ' '1'
+    Set-RegistryValue "$hive\Console\%%Startup" 'DelegationConsole' 'REG_SZ' '{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}'
+    Set-RegistryValue "$hive\Console\%%Startup" 'DelegationTerminal' 'REG_SZ' '{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}'
+}
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\CloudStore' 'DisableRoamingSync' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\AppManagement\AppSettings' 'ArchiveAppsEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\CPSS\Store\InkingAndTypingPersonalization' 'Value' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications' 'NoTileApplicationNotification' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.Suggested' 'Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.SecurityAndMaintenance' 'Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'SettingsPageVisibilityNotifications' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\DeviceAccess\Global\LooselyCoupled' 'Value' 'REG_SZ' 'Deny'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\SettingSync' 'SyncPolicy' 'REG_DWORD' '5'
+foreach ($syncGrp in @('AppSync', 'Personalization', 'BrowserSettings', 'Credentials', 'Accessibility', 'Windows', 'PackageState', 'DesktopTheme', 'StartLayout', 'Language')) {
+    Set-RegistryValue "HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\SettingSync\Groups\$syncGrp" 'Enabled' 'REG_DWORD' '0'
+}
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager' 'RotatingLockScreenEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager' 'RotatingLockScreenOverlayEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager' 'RemediationRequired' 'REG_DWORD' '0'
+foreach ($cdmId in @('202914', '280810', '280811', '280815', '314559', '314563', '338387', '353698', '370697', '370700', '400923')) {
+    Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager' "SubscribedContent-$($cdmId)Enabled" 'REG_DWORD' '0'
+}
+Set-RegistryValue 'HKLM\zDEFAULT\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager' 'PreInstalledAppsEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zDEFAULT\SOFTWARE\Microsoft\Windows\CurrentVersion\ContentDeliveryManager' 'SilentInstalledAppsEnabled' 'REG_DWORD' '0'
 
-# 17. Disable Auto Update Driver
-Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'ExcludeWUDriversInQualityUpdate' 'REG_DWORD' '1'
-Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching' 'SearchOrderConfig' 'REG_DWORD' '0'
+# Location, Wi-Fi & Bluetooth Privacy/Consent (disable-location, disable-wifi, disable-bluetooth, remove-ai)
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\lfsvc\Service\Configuration' 'Status' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Overrides\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}' 'SensorPermissionState' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Sensor\Permissions\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}' 'SensorPermissionState' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSYSTEM\Maps' 'AutoUpdateEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Maps' 'AutoDownloadAndUpdateMapData' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Maps' 'AllowUntriggeredNetworkTrafficOnSettingsPage' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location' 'ShowGlobalPrompts' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WcmSvc\GroupPolicy' 'fMinimizeConnections' 'REG_DWORD' '3'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\default\WiFi\AllowAutoConnectToWiFiSenseHotspots' 'Enabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\default\Wifi\AllowAutoConnectToWiFiSenseHotspots' 'value' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\default\WiFi\AllowWiFiHotSpotReporting' 'value' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WcmSvc\wifinetworkmanager\config' 'AutoConnectAllowedOEM' 'REG_DWORD' '0'
 
-# 18. Disable Accessibility (Sticky Keys, Toggle Keys, Filter Keys shortcuts)
-Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Accessibility\StickyKeys' 'Flags' 'REG_SZ' '506'
-Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Accessibility\ToggleKeys' 'Flags' 'REG_SZ' '58'
-Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Accessibility\Keyboard Response' 'Flags' 'REG_SZ' '122'
-# 19. Disable Weather/Widgets Taskbar Icon
-Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Dsh' 'AllowNewsAndInterests' 'REG_DWORD' '0'
-Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'TaskbarDa' 'REG_DWORD' '0'
+$deniedCapabilities = @('location', 'bluetooth', 'bluetoothSync', 'wifiData', 'wifiDirect', 'cellularData', 'systemAIModels')
+$allowedCapabilities = @(
+    'webcam', 'microphone', 'documentsLibrary', 'downloadsFolder', 'musicLibrary',
+    'picturesLibrary', 'videosLibrary', 'broadFileSystemAccess', 'graphicsCaptureProgrammatic',
+    'graphicsCaptureWithoutBorder', 'screenshotsAndScreenRecording', 'screenshotBorders', 'appDiagnostics'
+)
+foreach ($consentRoot in @(
+    'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore',
+    'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore',
+    'HKLM\zDEFAULT\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore'
+)) {
+    foreach ($cap in $deniedCapabilities) {
+        Set-RegistryValue "$consentRoot\$cap" 'Value' 'REG_SZ' 'Deny'
+        Set-RegistryValue "$consentRoot\$cap\NonPackaged" 'Value' 'REG_SZ' 'Deny'
+    }
+    foreach ($cap in $allowedCapabilities) {
+        Set-RegistryValue "$consentRoot\$cap" 'Value' 'REG_SZ' 'Allow'
+        Set-RegistryValue "$consentRoot\$cap\NonPackaged" 'Value' 'REG_SZ' 'Allow'
+    }
+}
 
-# 20. Disable Cross Device Experience Host / Connected Devices Platform
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\CDPSvc' 'Start' 'REG_DWORD' '4'
-# 21. Disable Application Compatibility Enhancements (Program Compatibility Assistant)
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\PcaSvc' 'Start' 'REG_DWORD' '4'
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\AeLookupSvc' 'Start' 'REG_DWORD' '4'
-Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\AppCompat' 'DisableEngine' 'REG_DWORD' '1'
-Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\AppCompat' 'DisablePCA' 'REG_DWORD' '1'
+# Accessibility Shortcut Flags Off (remove-accessibility)
+Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Accessibility\StickyKeys' 'Flags' 'REG_SZ' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Accessibility\ToggleKeys' 'Flags' 'REG_SZ' '56'
+Set-RegistryValue 'HKLM\zNTUSER\Control Panel\Accessibility\Keyboard Response' 'Flags' 'REG_SZ' '124'
+foreach ($accSub in @('HighContrast', 'Blind Access', 'On', 'Keyboard Preference', 'AudioDescription', 'SlateLaunch', 'SoundSentry', 'TimeOut', 'ShowSounds', 'MouseKeys')) {
+    Set-RegistryValue "HKLM\zNTUSER\Control Panel\Accessibility\$accSub" 'Flags' 'REG_SZ' '0'
+}
 
-# 22. Disable Windows Recall / AI Data Analysis (From tiny11-recipe)
-Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsAI' 'DisableAIDataAnalysis' 'REG_DWORD' '1'
-
-# 23. Remove & Disable Xbox Services, Game Bar, Capture Service (ExpertActions)
-Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\GameDVR' 'AllowGameDVR' 'REG_DWORD' '0'
-Set-RegistryValue 'HKLM\zNTUSER\System\GameConfigStore' 'GameDVR_Enabled' 'REG_DWORD' '0'
-Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR' 'AppCaptureEnabled' 'REG_DWORD' '0'
-
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\XblAuthManager' 'Start' 'REG_DWORD' '4'
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\XblGameSave' 'Start' 'REG_DWORD' '4'
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\XboxNetApiSvc' 'Start' 'REG_DWORD' '4'
-Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\XboxGipSvc' 'Start' 'REG_DWORD' '4'
+# [8] Services Configuration (Safe Offline Check — Defender & Hyper-V Untouched)
+$servicesToDisable = @(
+    # Core FSOS-X Telemetry, Update & Legacy Services
+    'WaaSMedicSvc', 'wuauserv', 'UsoSvc', 'BITS', 'uhssvc', 'whesvc',
+    'DiagTrack', 'dmwappushservice', 'diagnosticshub.standardcollector.service', 'Telemetry',
+    'wisvc', 'InventorySvc', 'WpnService', 'WerSvc', 'wercplsupport',
+    'troubleshootingsvc', 'UCPD', 'WPCMonSvc', 'diagsvc', 'Wecsvc',
+    'CDPUserSvc', 'CDPSvc', 'PhoneSvc', 'AeLookupSvc',
+    'lmhosts', 'TrkWks', 'svsvc', 'RetailDemo', 'WMPNetworkSvc',
+    'DialogBlockingService', 'AssignedAccessManagerSvc', 'AppVClient',
+    'WSAIFabricSvc', 'PimIndexMaintenanceSvc', 'shpamsvc',
+    'Fax', 'RemoteRegistry', 'RemoteAccess', 'MessagingService', 'EFS', 'CscService',
+    'fdc', 'flpydisk', 'sfloppy', 'serial', 'serenum', 'sermouse', 'ErrDev', 'CompositeBus',
+    'SEMgrSvc', 'SCardSvr', 'ScDeviceEnum',
+    # Selected Options: Edge, Xbox, AI, Power Saving, Printing, Location, Wi-Fi & Bluetooth
+    'edgeupdate', 'edgeupdatem', 'MicrosoftEdgeElevationService',
+    'BcastDVRUserService', 'xbgm', 'XblAuthManager', 'XblGameSave', 'XboxNetApiSvc', 'XboxGipSvc',
+    'AppIDSvc', 'GpuEnergyDrv',
+    'Spooler', 'PrintNotify', 'printworkflowusersvc', 'PrintDeviceConfigurationService',
+    'PrintScanBrokerService', 'usbprint', 'fhsvc', 'stisvc',
+    'MapsBroker',
+    'wcncsvc', 'NetBT', 'icssvc', 'SharedAccess', 'RmSvc', 'DisplayEnhancementService',
+    'bthserv', 'BthAvctpSvc', 'BluetoothUserService', 'Microsoft_Bluetooth_AvrcpTransport',
+    'BthA4dp', 'BthEnum', 'BthHFEnum', 'BthLEEnum', 'BTHMODEM', 'RFCOMM',
+    'BTAGService', 'BTHUSB', 'BTHPORT', 'BthMini', 'HidBth'
+)
+foreach ($svc in $servicesToDisable) {
+    Set-ServiceStartup -name $svc -start 4
+}
+Set-ServiceStartup -name 'PcaSvc' -start 4 -removeDelayed
+Set-ServiceStartup -name 'lfsvc' -start 4 -removeTriggers
+Set-ServiceStartup -name 'WlanSvc' -start 3
 Remove-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\CaptureService'
 
-# 24. Pause Windows Update (Max 2077)
-Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseFeatureUpdatesStartTime' 'REG_SZ' '2024-01-01T00:00:00Z'
-Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseQualityUpdatesStartTime' 'REG_SZ' '2024-01-01T00:00:00Z'
-Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseUpdatesStartTime' 'REG_SZ' '2024-01-01T00:00:00Z'
-Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseFeatureUpdatesEndTime' 'REG_SZ' '2077-12-31T23:59:59Z'
-Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseQualityUpdatesEndTime' 'REG_SZ' '2077-12-31T23:59:59Z'
-Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseUpdatesExpiryTime' 'REG_SZ' '2077-12-31T23:59:59Z'
+foreach ($autoSvc in @('Schedule', 'EventLog', 'RpcSs', 'RpcEptMapper', 'DcomLaunch', 'Winmgmt', 'LanmanWorkstation', 'NlaSvc', 'netprofm', 'Dnscache', 'Dhcp', 'iphlpsvc', 'tcpipreg', 'WSearch')) {
+    Set-ServiceStartup -name $autoSvc -start 2 -removeDelayed
+}
+foreach ($manualSvc in @('DevQueryBroker', 'DevicesFlowUserSvc', 'WdiServiceHost', 'WdiSystemHost', 'wmiApSrv')) {
+    Set-ServiceStartup -name $manualSvc -start 3
+}
 
-# 25. Silent Kill Game Bar URL Protocol (Redirecting ms-gamebar to systray.exe)
-Write-Output "Nullifying ms-gamebar & ms-gamebarservices URL Protocols..."
-& 'reg' 'add' 'HKLM\zSOFTWARE\Classes\ms-gamebar' '/f' '/ve' '/d' 'URL:ms-gamebar' | Out-Null
-& 'reg' 'add' 'HKLM\zSOFTWARE\Classes\ms-gamebar' '/f' '/v' 'URL Protocol' '/d' '' | Out-Null
-& 'reg' 'add' 'HKLM\zSOFTWARE\Classes\ms-gamebar' '/f' '/v' 'NoOpenWith' '/d' '' | Out-Null
-& 'reg' 'add' 'HKLM\zSOFTWARE\Classes\ms-gamebar\shell\open\command' '/f' '/ve' '/d' "`"C:\Windows\System32\systray.exe`"" | Out-Null
+# [9] Phase 5 & 6: Shell, Start Menu, Taskbar, Explorer & Right-Click Utility Menus
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\ImmersiveShell' 'SignInMode' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\ImmersiveShell' 'TabletMode' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\PasswordLess\Device' 'DevicePasswordLessBuildVersion' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\Maintenance' 'MaintenanceDisabled' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' 'ShowRecommendations' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' 'EnablePrelaunch' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Dsh' 'AllowNewsAndInterests' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Explorer' 'HideTaskViewButton' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Explorer' 'ShowOrHideMostUsedApps' 'REG_DWORD' '2'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Explorer' 'HideRecommendedPersonalizedSites' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Explorer' 'HideRecommendedSection' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\current\device\Start' 'HideRecommendedSection' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\current\device\Education' 'IsEducationEnvironment' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Clipboard' 'EnableClipboardHistory' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Clipboard' 'EnableClipboardHistory' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Clipboard' 'CloudClipboardAutomaticUpload' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Clipboard' 'CloudClipRDPOverride' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\SOFTWARE\Microsoft\Notepad' 'ShowStoreBanner' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\Bags\AllFolders\Shell' 'FolderType' 'REG_SZ' 'NotSpecified'
 
-& 'reg' 'add' 'HKLM\zSOFTWARE\Classes\ms-gamebarservices' '/f' '/ve' '/d' 'URL:ms-gamebarservices' | Out-Null
-& 'reg' 'add' 'HKLM\zSOFTWARE\Classes\ms-gamebarservices' '/f' '/v' 'URL Protocol' '/d' '' | Out-Null
-& 'reg' 'add' 'HKLM\zSOFTWARE\Classes\ms-gamebarservices' '/f' '/v' 'NoOpenWith' '/d' '' | Out-Null
-& 'reg' 'add' 'HKLM\zSOFTWARE\Classes\ms-gamebarservices\shell\open\command' '/f' '/ve' '/d' "`"C:\Windows\System32\systray.exe`"" | Out-Null
+# Remove Explorer Home & Gallery Clutter + Blocked Shell Extensions
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}'
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace_41040327\{e88865ea-0e1c-4e20-9aa6-edcd0212c87c}'
+Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace_36354489\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}'
+Remove-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}'
+Remove-RegistryValue 'HKLM\zDEFAULT\Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace\{f874310e-b6b7-47dc-bc84-b9e6b38f5903}'
+foreach ($blockedExt in @('{7AD84985-87B4-4a16-BE58-8B72A5B390F7}', '{e2bf9676-5f8f-435c-97eb-11607a5bedf7}', '{596AB062-B4D2-4215-9F74-E9109B0A8153}')) {
+    Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked' $blockedExt 'REG_SZ' ''
+    Set-RegistryValue 'HKLM\zSOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Shell Extensions\Blocked' $blockedExt 'REG_SZ' ''
+}
+
+$suppressedPins = @(
+    'TaskViewPin', 'OutlookWebPin', 'WidgetsPin', 'ChatPin', 'MailPin', 'OutlookPin',
+    'CopilotPin', 'CopilotPWAPin', 'LinkedInPin', 'DevHomePin', 'NotepadPin', 'PhotosPin',
+    'GetStartedPin', 'SettingsPin', 'SnippingToolPin', 'XboxPin', 'StorePin', 'EdgePin'
+)
+foreach ($hive in @('HKLM\zNTUSER', 'HKLM\zDEFAULT')) {
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer" 'ShowRecommendations' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer" 'ShowCloudFilesInQuickAccess' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer" 'ShowFrequent' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer" 'ShowRecent' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'LaunchTo' 'REG_DWORD' '1'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'ShowFrequent' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'ShowRecent' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'ShowTaskViewButton' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'TaskbarDa' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'TaskbarMn' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'ShowCopilotButton' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'Start_ShowFrequentList' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'Start_ShowRecentList' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'Start_AccountNotifications' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'Start_TrackDocs' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'Start_IrisRecommendations' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'Start_TrackProgs' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'Start_TrackEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'Start_Layout' 'REG_DWORD' '1'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'Start_AllAppsView' 'REG_DWORD' '1'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Start" 'StartLayoutMode' 'REG_DWORD' '1'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'EnableSnapAssistFlyoutOnHover' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'EnableSnapAssistFlyout' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'SnapAssist' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'SnapFill' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'EnableSnapBar' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'JointResize' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'MultiTaskingAltTabFilter' 'REG_DWORD' '3'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'NoNetCrawling' 'REG_DWORD' '1'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'DisablePreviewWindow' 'REG_DWORD' '1'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'DisablePreviewDesktop' 'REG_DWORD' '1'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced" 'ShowSyncProviderNotifications' 'REG_DWORD' '0'
+    Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\TaskbarDeveloperSettings" 'TaskbarEndTask' 'REG_DWORD' '1'
+    foreach ($pin in $suppressedPins) {
+        Set-RegistryValue "$hive\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband\AuxilliaryPins" $pin 'REG_DWORD' '0'
+    }
+}
+
+# FSOS Right-Click Context Menu Utilities (Power Plans, Safe Mode, Drive Tools, Take Ownership, PS1 RunAs)
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\PowerOptions' 'Position' 'REG_SZ' 'Middle'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\PowerOptions' 'MUIVerb' 'REG_SZ' 'Power Plans'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\PowerOptions' 'Icon' 'REG_SZ' 'powercpl.dll'
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\PowerOptions\command' 'REG_SZ' 'control.exe powercfg.cpl'
+
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode' 'MUIVerb' 'REG_SZ' 'Safe Mode'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode' 'SubCommands' 'REG_SZ' ''
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode' 'icon' 'REG_SZ' 'bootux.dll,-1032'
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\001-Normal' 'REG_SZ' 'Normal Mode'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\001-Normal' 'HasLUAShield' 'REG_SZ' ''
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\001-Normal\command' 'REG_SZ' 'powershell -windowstyle hidden -command "Start-Process cmd -ArgumentList ''/s,/c,bcdedit /deletevalue {current} safeboot & bcdedit /deletevalue {current} safebootalternateshell & shutdown -r -t 00 -f'' -Verb runAs"'
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\002-Safe' 'REG_SZ' 'Safe Mode'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\002-Safe' 'HasLUAShield' 'REG_SZ' ''
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\002-Safe\command' 'REG_SZ' 'powershell -windowstyle hidden -command "Start-Process cmd -ArgumentList ''/s,/c,bcdedit /set {current} safeboot minimal & bcdedit /deletevalue {current} safebootalternateshell & shutdown -r -t 00 -f'' -Verb runAs"'
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\003-SafeNet' 'REG_SZ' 'Safe Mode + Networking'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\003-SafeNet' 'HasLUAShield' 'REG_SZ' ''
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\003-SafeNet\command' 'REG_SZ' 'powershell -windowstyle hidden -command "Start-Process cmd -ArgumentList ''/s,/c,bcdedit /set {current} safeboot network & bcdedit /deletevalue {current} safebootalternateshell & shutdown -r -t 00 -f'' -Verb runAs"'
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\004-SafeCmd' 'REG_SZ' 'Safe Mode + CMD'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\004-SafeCmd' 'HasLUAShield' 'REG_SZ' ''
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\DesktopBackground\Shell\BootMode\Shell\004-SafeCmd\command' 'REG_SZ' 'powershell -windowstyle hidden -command "Start-Process cmd -ArgumentList ''/s,/c,bcdedit /set {current} safeboot minimal & bcdedit /set {current} safebootalternateshell yes & shutdown -r -t 00 -f'' -Verb runAs"'
+
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Drive\shell\DriveTools' 'Icon' 'REG_SZ' 'dfrgui.exe'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Drive\shell\DriveTools' 'SubCommands' 'REG_SZ' ''
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Drive\shell\DriveTools' 'HasLUAShield' 'REG_SZ' ''
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Drive\Shell\DriveTools\shell\001-Analyze' 'MUIVerb' 'REG_SZ' 'Analyze Drive'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Drive\Shell\DriveTools\shell\001-Analyze' 'HasLUAShield' 'REG_SZ' ''
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\Drive\Shell\DriveTools\shell\001-Analyze\command' 'REG_SZ' 'PowerShell -windowstyle hidden -command "Start-Process cmd -ArgumentList ''/s,/k, defrag %1 /A'' -Verb runAs"'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Drive\Shell\DriveTools\shell\002-OptOne' 'MUIVerb' 'REG_SZ' 'Optimize Drive'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Drive\Shell\DriveTools\shell\002-OptOne' 'HasLUAShield' 'REG_SZ' ''
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\Drive\Shell\DriveTools\shell\002-OptOne\command' 'REG_SZ' 'PowerShell -windowstyle hidden -command "Start-Process cmd -ArgumentList ''/s,/k, defrag %1 /O /H'' -Verb runAs"'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Drive\Shell\DriveTools\shell\003-OptAll' 'MUIVerb' 'REG_SZ' 'Optimize All Drives'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Drive\Shell\DriveTools\shell\003-OptAll' 'HasLUAShield' 'REG_SZ' ''
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\Drive\Shell\DriveTools\shell\003-OptAll\command' 'REG_SZ' 'PowerShell -windowstyle hidden -command "Start-Process cmd -ArgumentList ''/s,/k, defrag /C /O /H'' -Verb runAs"'
+
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Directory\shell\runas' 'NoWorkingDirectory' 'REG_SZ' ''
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Directory\shell\runas' 'HasLUAShield' 'REG_SZ' ''
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Directory\shell\runas\command' 'IsolatedCommand' 'REG_SZ' 'cmd.exe /c takeown /f %1 /r /d y && icacls %1 /grant administrators:F'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\.pow' 'FriendlyTypeName' 'REG_SZ' 'Power Plan'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Microsoft.PowerShellScript.1' 'FriendlyTypeName' 'REG_SZ' 'Windows PowerShell Script'
+Set-RegistryValue 'HKLM\zSOFTWARE\Classes\Microsoft.PowerShellScript.1\Shell\RunAs' 'HasLUAShield' 'REG_SZ' ''
+Set-RegistryDefaultValue 'HKLM\zSOFTWARE\Classes\Microsoft.PowerShellScript.1\Shell\Open\Command' 'REG_SZ' '"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" -File "%1"'
 # ==============================================================
-# FSOS-X PLAYBOOK TWEAKS & CUSTOM SETTINGS END
+# FSOS-X R12H1 (v12.1) PLAYBOOK TWEAKS END
 # ==============================================================
 
 # ==============================================================
-# VISUAL RUNTIME AUTO-INSTALLER INTEGRATION (ALTERNATIVE 1 - BATCH SCRIPT)
+# VISUAL RUNTIME AUTO-INSTALLER INTEGRATION (RUNONCE - VCREDIST ONLY)
 # ==============================================================
 Write-Output "Configuring Visual Runtime auto-installer via RunOnce (Batch Method)..."
 
-# Mengarahkan pencarian ke folder VCRedist dan mencari file spesifik
 $vcFolder = "$PSScriptRoot\VCRedist"
 $batFile = Get-ChildItem -Path $vcFolder -Filter "install_all_vcredist.bat" -ErrorAction SilentlyContinue | Select-Object -First 1
 
-if ((Test-Path $vcFolder) -and $batFile) {
+if ((Test-Path -LiteralPath $vcFolder) -and ($null -ne $batFile)) {
     Write-Output "Found Visual Runtime folder and batch script: $($batFile.Name)"
-    
-    # Salin seluruh folder VCRedist beserta isinya ke dalam Setup Windows
     $targetFolder = "$ScratchDisk\scratchdir\Windows\Setup\VCRedist"
     Copy-Item -Path $vcFolder -Destination $targetFolder -Recurse -Force
     Write-Output "Copied VCRedist folder to C:\Windows\Setup\VCRedist inside WIM image."
-    
-    # Membuat script wrapper .cmd di root Windows untuk menjalankan dan membersihkan
-    # Perintah 'start /wait' mencegah 'exit' pada file batch bawaan membunuh proses RunOnce
+
     $wrapperScript = "$ScratchDisk\scratchdir\Windows\InstallVCRuntime.cmd"
     @"
 @echo off
 start /wait "" "C:\Windows\Setup\VCRedist\$($batFile.Name)"
 rmdir /s /q "C:\Windows\Setup\VCRedist"
 del "%~f0"
-"@ | Out-File -FilePath $wrapperScript -Encoding ASCII
+"@ | Out-File -FilePath $wrapperScript -Encoding ASCII -Force
 
-    # Tambahkan command eksekusi wrapper ke registry RunOnce
     $runOnceCmd = "cmd.exe /c C:\Windows\InstallVCRuntime.cmd"
     Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce' 'InstallVC' 'REG_SZ' $runOnceCmd
-    
     Write-Output "RunOnce registry key added successfully!"
 } else {
     Write-Output "------------------------------------------------------------------------"
@@ -595,21 +1568,111 @@ del "%~f0"
 }
 # ==============================================================
 
-Write-Host "Deleting scheduled task definition files..."
+Write-Host "Removing telemetry, update, location & bloat scheduled tasks offline (TaskCache + XML)..."
 $tasksPath = "$ScratchDisk\scratchdir\Windows\System32\Tasks"
-
-# Application Compatibility Appraiser & Experience (removes the entire folder completely)
-Remove-Item -Path "$tasksPath\Microsoft\Windows\Application Experience" -Recurse -Force -ErrorAction SilentlyContinue
-
-# Customer Experience Improvement Program (removes the entire folder and all tasks within it)
-Remove-Item -Path "$tasksPath\Microsoft\Windows\Customer Experience Improvement Program" -Recurse -Force -ErrorAction SilentlyContinue
-
-# Chkdsk Proxy
-Remove-Item -Path "$tasksPath\Microsoft\Windows\Chkdsk\Proxy" -Force -ErrorAction SilentlyContinue
-
-# Windows Error Reporting (QueueReporting)
-Remove-Item -Path "$tasksPath\Microsoft\Windows\Windows Error Reporting\QueueReporting" -Force -ErrorAction SilentlyContinue
-Write-Host "Task files have been deleted."
+$offlineTasksToRemove = @(
+    'Microsoft\Windows\Application Experience',
+    'Microsoft\Windows\Customer Experience Improvement Program',
+    'Microsoft\Windows\Feedback\Siuf',
+    'Microsoft\Windows\Flighting',
+    'Microsoft\Windows\WindowsAI',
+    'Microsoft\Windows\Maps',
+    'Microsoft\Windows\Location',
+    'Microsoft\Windows\PushToInstall',
+    'Microsoft\Windows\RetailDemo',
+    'Microsoft\Windows\RemoteAssistance',
+    'Microsoft\Windows\CloudRestore',
+    'Microsoft\Windows\SettingSync',
+    'Microsoft\Windows\Sustainability',
+    'Microsoft\Windows\WaaSMedic',
+    'Microsoft\Windows\InstallService',
+    'Microsoft\Windows\DiskDiagnostic',
+    'Microsoft\Windows\DiskFootprint\Diagnostics',
+    'Microsoft\Windows\Device Information',
+    'Microsoft\Windows\Diagnosis\RecommendedTroubleshootingScanner',
+    'Microsoft\Windows\Diagnosis\Scheduled',
+    'Microsoft\Windows\DUSM\dusmtask',
+    'Microsoft\Windows\Maintenance\WinSAT',
+    'Microsoft\Windows\MemoryDiagnostic',
+    'Microsoft\Windows\NetTrace\GatherNetworkInfo',
+    'Microsoft\Windows\Offline Files\Background Synchronization',
+    'Microsoft\Windows\PI\Sqm-Tasks',
+    'Microsoft\Windows\Power Efficiency Diagnostics\AnalyzeSystem',
+    'Microsoft\Windows\Registry\RegIdleBackup',
+    'Microsoft\Windows\AppxDeploymentClient\UCPD velocity',
+    'Microsoft\Windows\Autochk\Proxy',
+    'Microsoft\Windows\Chkdsk\Proxy',
+    'Microsoft\Windows\Chkdsk\ProactiveScan',
+    'Microsoft\Windows\Shell\FamilySafetyMonitor',
+    'Microsoft\Windows\Shell\FamilySafetyRefreshTask',
+    'Microsoft\Windows\Shell\ThemesSyncedImageDownload',
+    'Microsoft\Windows\Speech\SpeechModelDownloadTask',
+    'Microsoft\Windows\Subscription\EnableLicenseAcquisition',
+    'Microsoft\Windows\Subscription\LicenseAcquisition',
+    'Microsoft\Windows\UPnP\UPnPHostConfig',
+    'Microsoft\Windows\USB\Usb-Notifications',
+    'Microsoft\Windows\WDI\ResolutionHost',
+    'Microsoft\Windows\Windows Error Reporting\QueueReporting',
+    'Microsoft\Windows\Wininet\CacheTask',
+    'Microsoft\Windows\Workplace Join',
+    'Microsoft\Windows\Input\LocalUserSyncDataAvailable',
+    'Microsoft\Windows\Input\MouseSyncDataAvailable',
+    'Microsoft\Windows\Input\PenSyncDataAvailable',
+    'Microsoft\Windows\Input\TouchPadSyncDataAvailable',
+    'Microsoft\Windows\Input\syncpensettings',
+    'Microsoft\Windows\CrossDevice\CleanupResumeTimelineData',
+    'Microsoft\Windows\SystemUptime\Resume on Boot',
+    'Microsoft\Windows\UpdateOrchestrator\AC Power Download',
+    'Microsoft\Windows\UpdateOrchestrator\AC Power Install',
+    'Microsoft\Windows\UpdateOrchestrator\Backup Scan',
+    'Microsoft\Windows\UpdateOrchestrator\Battery Saver Deferred Install',
+    'Microsoft\Windows\UpdateOrchestrator\Driver Install',
+    'Microsoft\Windows\UpdateOrchestrator\Maintenance Install',
+    'Microsoft\Windows\UpdateOrchestrator\MusUx_LogonUpdateResults',
+    'Microsoft\Windows\UpdateOrchestrator\MusUx_UpdateInterval',
+    'Microsoft\Windows\UpdateOrchestrator\Policy Install',
+    'Microsoft\Windows\UpdateOrchestrator\Reboot',
+    'Microsoft\Windows\UpdateOrchestrator\Reboot_AC',
+    'Microsoft\Windows\UpdateOrchestrator\Reboot_Battery',
+    'Microsoft\Windows\UpdateOrchestrator\Refresh Settings',
+    'Microsoft\Windows\UpdateOrchestrator\Report Policies',
+    'Microsoft\Windows\UpdateOrchestrator\Report policies',
+    'Microsoft\Windows\UpdateOrchestrator\Resume On Boot',
+    'Microsoft\Windows\UpdateOrchestrator\Schedule Maintenance Work',
+    'Microsoft\Windows\UpdateOrchestrator\Schedule Retry Scan',
+    'Microsoft\Windows\UpdateOrchestrator\Schedule Wake To Work',
+    'Microsoft\Windows\UpdateOrchestrator\Start Oobe Expedite Work',
+    'Microsoft\Windows\UpdateOrchestrator\StartOobeAppsScan',
+    'Microsoft\Windows\UpdateOrchestrator\StartOobeAppsScan_LicenseAccepted',
+    'Microsoft\Windows\UpdateOrchestrator\StartOobeAppsScan_OobeAppReady',
+    'Microsoft\Windows\UpdateOrchestrator\StartOobeAppsScanAfterUpdate',
+    'Microsoft\Windows\UpdateOrchestrator\UIEOrchestrator',
+    'Microsoft\Windows\UpdateOrchestrator\Universal Orchestrator Idle Start',
+    'Microsoft\Windows\UpdateOrchestrator\Universal Orchestrator Start',
+    'Microsoft\Windows\UpdateOrchestrator\USO_UxBroker',
+    'Microsoft\Windows\UpdateOrchestrator\USO_UxBroker_Display',
+    'Microsoft\Windows\UpdateOrchestrator\USO_UxBroker_ReadyToReboot',
+    'Microsoft\Windows\UpdateOrchestrator\UUS Failover Task',
+    'Microsoft\Windows\WindowsUpdate\Automatic App Update',
+    'Microsoft\Windows\WindowsUpdate\Scheduled Start',
+    'Microsoft\Windows\WindowsUpdate\Scheduled Start With Network',
+    'Microsoft\Windows\WindowsUpdate\sih',
+    'Microsoft\Windows\WindowsUpdate\sihboot',
+    'Microsoft\Windows\WindowsUpdate\sihpostreboot',
+    'Microsoft\XblGameSave'
+)
+foreach ($relTask in $offlineTasksToRemove) {
+    Remove-OfflineScheduledTask -relativeTaskPath $relTask -tasksDir $tasksPath -adminAccount $adminGroup.Value
+}
+if (Test-Path -LiteralPath $tasksPath) {
+    Get-ChildItem -LiteralPath $tasksPath -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^(MicrosoftEdgeUpdateTask|OneDrive|CrossDeviceResume)' } |
+        ForEach-Object {
+            $relDynamic = $_.FullName.Substring($tasksPath.Length).TrimStart('\')
+            Remove-OfflineScheduledTask -relativeTaskPath $relDynamic -tasksDir $tasksPath -adminAccount $adminGroup.Value
+        }
+}
+Write-Host "Offline scheduled tasks and TaskCache entries have been cleaned."
 Write-Host "Unmounting Registry..."
 reg unload HKLM\zCOMPONENTS | Out-Null
 reg unload HKLM\zDEFAULT | Out-Null
