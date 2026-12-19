@@ -84,14 +84,10 @@ function Remove-RegistryValue {
     param (
         [string]$path
     )
-    $regPath = 'Registry::' + ($path -replace '^HKLM\\', 'HKEY_LOCAL_MACHINE\')
-    if (Test-Path -LiteralPath $regPath) {
-        try {
-            & 'reg' 'delete' $path '/f' 2>$null | Out-Null
-            Write-Output "Removed registry key: $path"
-        } catch {
-            Write-Output "Error removing registry key: $_"
-        }
+    & 'reg' 'query' $path '/ve' >$null 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        & 'reg' 'delete' $path '/f' >$null 2>&1
+        Write-Output "Removed registry key: $path"
     }
 }
 
@@ -100,9 +96,9 @@ function Remove-RegistryProperty {
         [string]$path,
         [string]$name
     )
-    $regPath = 'Registry::' + ($path -replace '^HKLM\\', 'HKEY_LOCAL_MACHINE\')
-    if (Test-Path -LiteralPath $regPath) {
-        & 'reg' 'delete' $path '/v' $name '/f' 2>$null | Out-Null
+    & 'reg' 'query' $path '/v' $name >$null 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        & 'reg' 'delete' $path '/v' $name '/f' >$null 2>&1
     }
 }
 
@@ -113,9 +109,9 @@ function Set-ServiceStartup {
         [switch]$removeDelayed,
         [switch]$removeTriggers
     )
-    $svcRegPath = "Registry::HKEY_LOCAL_MACHINE\zSYSTEM\ControlSet001\Services\$name"
-    if (Test-Path -LiteralPath $svcRegPath) {
-        $svcKey = "HKLM\zSYSTEM\ControlSet001\Services\$name"
+    $svcKey = "HKLM\zSYSTEM\ControlSet001\Services\$name"
+    & 'reg' 'query' $svcKey '/ve' >$null 2>&1
+    if ($LASTEXITCODE -eq 0) {
         Set-RegistryValue $svcKey 'Start' 'REG_DWORD' "$start"
         if ($removeDelayed) {
             Remove-RegistryProperty $svcKey 'DelayedAutostart'
@@ -126,37 +122,71 @@ function Set-ServiceStartup {
     }
 }
 
+function Dismount-RegistryHive {
+    param (
+        [string]$hiveName
+    )
+    $Error.Clear()
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+        [System.GC]::Collect()
+        [System.GC]::WaitForPendingFinalizers()
+        [System.GC]::Collect()
+        & 'reg' 'unload' $hiveName >$null 2>&1
+        & 'reg' 'query' $hiveName '/ve' >$null 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Output "Unloaded registry hive: $hiveName"
+            return
+        }
+        Write-Output "Hive $hiveName still busy (attempt $attempt/6), retrying in 2s..."
+        Start-Sleep -Seconds 2
+    }
+    Write-Warning "Hive $hiveName could not be unloaded after 6 attempts!"
+}
+
 function Grant-OfflineRegKeyOwnership {
     param (
         [string]$subKey
     )
+    $adminId = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+    $sysId   = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'
+    $rkOwner = $null
     try {
-        $adminId = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-32-544'
-        $sysId   = New-Object System.Security.Principal.SecurityIdentifier 'S-1-5-18'
-        $hklm    = [Microsoft.Win32.Registry]::LocalMachine
-        $rk = $hklm.OpenSubKey(
+        $rkOwner = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
             $subKey,
             [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
             [System.Security.AccessControl.RegistryRights]'TakeOwnership,ReadPermissions,ChangePermissions'
         )
-        if (-not $rk) { return }
-        $acl = $rk.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
-        $acl.SetOwner($adminId)
-        $rk.SetAccessControl($acl)
-        $rk.Close()
+        if ($null -ne $rkOwner) {
+            $acl = $rkOwner.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
+            $acl.SetOwner($adminId)
+            $rkOwner.SetAccessControl($acl)
+        }
+    } catch {} finally {
+        if ($null -ne $rkOwner) {
+            $rkOwner.Close()
+            $rkOwner.Dispose()
+        }
+    }
 
-        $rk = $hklm.OpenSubKey(
+    $rkPerm = $null
+    try {
+        $rkPerm = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
             $subKey,
             [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
             [System.Security.AccessControl.RegistryRights]'ChangePermissions,ReadPermissions'
         )
-        if (-not $rk) { return }
-        $acl = $rk.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
-        $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($adminId, 'FullControl', 'ContainerInherit', 'None', 'Allow')))
-        $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($sysId, 'FullControl', 'ContainerInherit', 'None', 'Allow')))
-        $rk.SetAccessControl($acl)
-        $rk.Close()
-    } catch {}
+        if ($null -ne $rkPerm) {
+            $acl = $rkPerm.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Access)
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($adminId, 'FullControl', 'ContainerInherit', 'None', 'Allow')))
+            $acl.AddAccessRule((New-Object System.Security.AccessControl.RegistryAccessRule($sysId, 'FullControl', 'ContainerInherit', 'None', 'Allow')))
+            $rkPerm.SetAccessControl($acl)
+        }
+    } catch {} finally {
+        if ($null -ne $rkPerm) {
+            $rkPerm.Close()
+            $rkPerm.Dispose()
+        }
+    }
 }
 
 function Grant-OfflineRegTreeOwnership {
@@ -164,16 +194,22 @@ function Grant-OfflineRegTreeOwnership {
         [string]$baseSubKey
     )
     Grant-OfflineRegKeyOwnership -subKey $baseSubKey
+    $childNames = @()
+    $rkList = $null
     try {
-        $rk = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($baseSubKey)
-        if ($rk) {
-            $childNames = $rk.GetSubKeyNames()
-            $rk.Close()
-            foreach ($child in $childNames) {
-                Grant-OfflineRegTreeOwnership -baseSubKey "$baseSubKey\$child"
-            }
+        $rkList = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($baseSubKey)
+        if ($null -ne $rkList) {
+            $childNames = @($rkList.GetSubKeyNames())
         }
-    } catch {}
+    } catch {} finally {
+        if ($null -ne $rkList) {
+            $rkList.Close()
+            $rkList.Dispose()
+        }
+    }
+    foreach ($child in $childNames) {
+        Grant-OfflineRegTreeOwnership -baseSubKey "$baseSubKey\$child"
+    }
 }
 
 function Remove-OfflineScheduledTask {
@@ -185,28 +221,27 @@ function Remove-OfflineScheduledTask {
     $rel = $relativeTaskPath.TrimStart('\')
     $cacheSubBase = 'zSOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache'
     $treeSubKey   = "$cacheSubBase\Tree\$rel"
-    $treeRegPath  = "Registry::HKEY_LOCAL_MACHINE\$treeSubKey"
 
-    if (Test-Path -LiteralPath $treeRegPath) {
+    & 'reg' 'query' "HKLM\$treeSubKey" '/ve' >$null 2>&1
+    if ($LASTEXITCODE -eq 0) {
         Grant-OfflineRegTreeOwnership -baseSubKey $treeSubKey
         $taskIds = @()
-        $selfId = (Get-ItemProperty -LiteralPath $treeRegPath -Name 'Id' -ErrorAction SilentlyContinue).Id
-        if ($selfId) { $taskIds += $selfId }
-        Get-ChildItem -LiteralPath $treeRegPath -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-            $cid = (Get-ItemProperty -Path $_.PSPath -Name 'Id' -ErrorAction SilentlyContinue).Id
-            if ($cid) { $taskIds += $cid }
+        foreach ($qLine in (& 'reg' 'query' "HKLM\$treeSubKey" '/s' '/v' 'Id' 2>$null)) {
+            if ($qLine -match '\sId\s+REG_SZ\s+(\{[0-9A-Fa-f\-]+\})') {
+                $taskIds += $Matches[1]
+            }
         }
         foreach ($tid in ($taskIds | Select-Object -Unique)) {
             foreach ($bucket in @('Tasks', 'Plain', 'Logon', 'Boot', 'Maintenance', 'UnifiedSchedule')) {
-                $bSubKey  = "$cacheSubBase\$bucket\$tid"
-                $bRegPath = "Registry::HKEY_LOCAL_MACHINE\$bSubKey"
-                if (Test-Path -LiteralPath $bRegPath) {
+                $bSubKey = "$cacheSubBase\$bucket\$tid"
+                & 'reg' 'query' "HKLM\$bSubKey" '/ve' >$null 2>&1
+                if ($LASTEXITCODE -eq 0) {
                     Grant-OfflineRegTreeOwnership -baseSubKey $bSubKey
-                    Remove-Item -LiteralPath $bRegPath -Recurse -Force -ErrorAction SilentlyContinue
+                    & 'reg' 'delete' "HKLM\$bSubKey" '/f' >$null 2>&1
                 }
             }
         }
-        Remove-Item -LiteralPath $treeRegPath -Recurse -Force -ErrorAction SilentlyContinue
+        & 'reg' 'delete' "HKLM\$treeSubKey" '/f' >$null 2>&1
     }
 
     $diskTarget = Join-Path $tasksDir $rel
@@ -272,11 +307,11 @@ do {
 if ((Test-Path "$DriveLetter\sources\boot.wim") -eq $false -or (Test-Path "$DriveLetter\sources\install.wim") -eq $false) {
     if ((Test-Path "$DriveLetter\sources\install.esd") -eq $true) {
         Write-Output "Found install.esd, converting to install.wim..."
-        Get-WindowsImage -ImagePath $DriveLetter\sources\install.esd
+        Get-WindowsImage -ImagePath "$DriveLetter\sources\install.esd"
         $index = Read-Host "Please enter the image index"
         Write-Output ' '
         Write-Output 'Converting install.esd to install.wim. This may take a while...'
-        Export-WindowsImage -SourceImagePath $DriveLetter\sources\install.esd -SourceIndex $index -DestinationImagePath $ScratchDisk\tiny11\sources\install.wim -Compressiontype Maximum -CheckIntegrity
+        Export-WindowsImage -SourceImagePath "$DriveLetter\sources\install.esd" -SourceIndex $index -DestinationImagePath "$ScratchDisk\tiny11\sources\install.wim" -Compressiontype Maximum -CheckIntegrity
     } else {
         Write-Output "Can't find Windows OS Installation files in the specified Drive Letter.."
         Write-Output "Please enter the correct DVD Drive Letter.."
@@ -292,9 +327,9 @@ Write-Output "Copy complete!"
 Start-Sleep -Seconds 2
 Clear-Host
 Write-Output "Getting image information:"
-$ImagesIndex = (Get-WindowsImage -ImagePath $ScratchDisk\tiny11\sources\install.wim).ImageIndex
+$ImagesIndex = (Get-WindowsImage -ImagePath "$ScratchDisk\tiny11\sources\install.wim").ImageIndex
 while ($ImagesIndex -notcontains $index) {
-    Get-WindowsImage -ImagePath $ScratchDisk\tiny11\sources\install.wim
+    Get-WindowsImage -ImagePath "$ScratchDisk\tiny11\sources\install.wim"
     $index = Read-Host "Please enter the image index"
 }
 Write-Output "Mounting Windows image. This may take a while."
@@ -307,7 +342,7 @@ try {
 	Write-Error "$wimFilePath not found"
 }
 New-Item -ItemType Directory -Force -Path "$ScratchDisk\scratchdir" > $null
-Mount-WindowsImage -ImagePath $ScratchDisk\tiny11\sources\install.wim -Index $index -Path $ScratchDisk\scratchdir
+Mount-WindowsImage -ImagePath "$ScratchDisk\tiny11\sources\install.wim" -Index $index -Path "$ScratchDisk\scratchdir"
 
 $imageIntl = & dism /English /Get-Intl "/Image:$($ScratchDisk)\scratchdir"
 $languageLine = $imageIntl -split '\n' | Where-Object { $_ -match 'Default system UI language : ([a-zA-Z]{2}-[a-zA-Z]{2})' }
@@ -525,7 +560,7 @@ foreach ($sysPkg in $systemPackages) {
 # -------------------------------------------------------------
 # REMOVE OPTIONAL FEATURES & CAPABILITIES (TINY11 + FSOS-X R12H1)
 # -------------------------------------------------------------
-Write-Output "Removing Optional Capabilities & Features (XPS, WordPad, Steps Recorder, Math Recognizer, IE, ISE, SMBDirect, WCF, WorkFolders)..."
+Write-Output "Removing Optional Capabilities & Features (XPS, WordPad, Steps Recorder, Math Recognizer, IE, ISE, WorkFolders)..."
 $installedCaps = & 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Get-Capabilities' |
     ForEach-Object {
         if ($_ -match 'Capability Identity : (.*(?:XPS\.Viewer|Microsoft\.Windows\.WordPad|App\.StepsRecorder|MathRecognizer|Browser\.InternetExplorer|Microsoft\.Windows\.PowerShell\.ISE).*)') {
@@ -535,9 +570,10 @@ $installedCaps = & 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Get-C
 foreach ($cap in $installedCaps) {
     & 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Remove-Capability' "/CapabilityName:$cap"
 }
-foreach ($feat in @('WorkFolders-Client', 'SmbDirect', 'WCF-Services45', 'WCF-TCP-PortSharing45')) {
-    & 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Disable-Feature' "/FeatureName:$feat" '/NoRestart' 2>$null | Out-Null
-}
+& 'dism' '/English' "/image:$($ScratchDisk)\scratchdir" '/Disable-Feature' '/FeatureName:WorkFolders-Client' '/Remove'
+
+Write-Output "Cleaning up image component store (StartComponentCleanup /ResetBase)..."
+& 'dism.exe' "/Image:$($ScratchDisk)\scratchdir" '/Cleanup-Image' '/StartComponentCleanup' '/ResetBase'
 # -------------------------------------------------------------
 
 # -------------------------------------------------------------
@@ -670,11 +706,11 @@ Clear-Host
 # REGISTRY TWEAKS
 # -------------------------------------------------------------
 Write-Output "Loading registry..."
-reg load HKLM\zCOMPONENTS $ScratchDisk\scratchdir\Windows\System32\config\COMPONENTS | Out-Null
-reg load HKLM\zDEFAULT $ScratchDisk\scratchdir\Windows\System32\config\default | Out-Null
-reg load HKLM\zNTUSER $ScratchDisk\scratchdir\Users\Default\ntuser.dat | Out-Null
-reg load HKLM\zSOFTWARE $ScratchDisk\scratchdir\Windows\System32\config\SOFTWARE | Out-Null
-reg load HKLM\zSYSTEM $ScratchDisk\scratchdir\Windows\System32\config\SYSTEM | Out-Null
+& 'reg' 'load' 'HKLM\zCOMPONENTS' "$ScratchDisk\scratchdir\Windows\System32\config\COMPONENTS" | Out-Null
+& 'reg' 'load' 'HKLM\zDEFAULT' "$ScratchDisk\scratchdir\Windows\System32\config\default" | Out-Null
+& 'reg' 'load' 'HKLM\zNTUSER' "$ScratchDisk\scratchdir\Users\Default\ntuser.dat" | Out-Null
+& 'reg' 'load' 'HKLM\zSOFTWARE' "$ScratchDisk\scratchdir\Windows\System32\config\SOFTWARE" | Out-Null
+& 'reg' 'load' 'HKLM\zSYSTEM' "$ScratchDisk\scratchdir\Windows\System32\config\SYSTEM" | Out-Null
 Write-Output "Bypassing system requirements(on the system image):"
 Set-RegistryValue 'HKLM\zDEFAULT\Control Panel\UnsupportedHardwareNotificationCache' 'SV1' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zDEFAULT\Control Panel\UnsupportedHardwareNotificationCache' 'SV2' 'REG_DWORD' '0'
@@ -839,16 +875,16 @@ foreach ($fam in $deprovisionedFamilies) {
 Remove-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Appx\AppxAllUserStore\EndOfLife'
 
 foreach ($asRoot in @(
-    'Registry::HKEY_LOCAL_MACHINE\zSOFTWARE\Microsoft\Active Setup\Installed Components',
-    'Registry::HKEY_LOCAL_MACHINE\zSOFTWARE\WOW6432Node\Microsoft\Active Setup\Installed Components'
+    'HKLM\zSOFTWARE\Microsoft\Active Setup\Installed Components',
+    'HKLM\zSOFTWARE\WOW6432Node\Microsoft\Active Setup\Installed Components'
 )) {
-    if (Test-Path -LiteralPath $asRoot) {
-        Get-ChildItem -LiteralPath $asRoot -ErrorAction SilentlyContinue | ForEach-Object {
-            $compName = (Get-ItemProperty -Path $_.PSPath -Name '(default)' -ErrorAction SilentlyContinue).'(default)'
-            $stubPath = (Get-ItemProperty -Path $_.PSPath -Name 'StubPath' -ErrorAction SilentlyContinue).StubPath
-            if (($compName -and $compName -match 'MicrosoftEdge|Microsoft Edge|Edge Update|OneDrive') -or
-                ($stubPath -and $stubPath -match 'MicrosoftEdge|msedge|OneDrive')) {
-                Remove-ItemProperty -Path $_.PSPath -Name 'StubPath' -Force -ErrorAction SilentlyContinue
+    & 'reg' 'query' $asRoot '/ve' >$null 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        foreach ($asKey in (& 'reg' 'query' $asRoot 2>$null | Where-Object { $_ -match '^HKEY_LOCAL_MACHINE\\' })) {
+            $normKey = $asKey.Trim() -replace '^HKEY_LOCAL_MACHINE\\', 'HKLM\'
+            $asDump = (& 'reg' 'query' $normKey 2>$null) -join "`n"
+            if ($asDump -match 'MicrosoftEdge|Microsoft Edge|Edge Update|msedge|OneDrive') {
+                Remove-RegistryProperty $normKey 'StubPath'
             }
         }
     }
@@ -1102,19 +1138,22 @@ if (Test-Path -LiteralPath $sourcePowFile) {
         & 'reg' 'copy' 'HKLM\zPOW' "$powerSchemesKey\$amdPowerGuid" '/s' '/f' 2>$null | Out-Null
         Set-RegistryValue "$powerSchemesKey\$amdPowerGuid" 'FriendlyName' 'REG_EXPAND_SZ' 'FSOS AMD Gaming'
         Set-RegistryValue "$powerSchemesKey\$amdPowerGuid" 'Description' 'REG_EXPAND_SZ' 'FrameSync Labs AMD gaming power profile'
-        [gc]::Collect()
-        & 'reg' 'unload' 'HKLM\zPOW' 2>$null | Out-Null
+        Dismount-RegistryHive 'HKLM\zPOW'
         Write-Output "Injected FSOS AMD Gaming power plan offline into SYSTEM hive."
     }
     Remove-Item -Path "$tempPowHive*" -Force -ErrorAction SilentlyContinue
 }
 
-$ultUserReg    = "Registry::HKEY_LOCAL_MACHINE\zSYSTEM\ControlSet001\Control\Power\User\PowerSchemes\$ultimatePowerGuid"
-$ultDefaultReg = "Registry::HKEY_LOCAL_MACHINE\zSYSTEM\ControlSet001\Control\Power\User\Default\PowerSchemes\$ultimatePowerGuid"
-if ((-not (Test-Path -LiteralPath $ultUserReg)) -and (Test-Path -LiteralPath $ultDefaultReg)) {
+& 'reg' 'query' "$powerSchemesKey\$ultimatePowerGuid" '/ve' >$null 2>&1
+$hasUltUser = ($LASTEXITCODE -eq 0)
+& 'reg' 'query' "$defaultPowerSchemesKey\$ultimatePowerGuid" '/ve' >$null 2>&1
+$hasUltDefault = ($LASTEXITCODE -eq 0)
+if ((-not $hasUltUser) -and $hasUltDefault) {
     & 'reg' 'copy' "$defaultPowerSchemesKey\$ultimatePowerGuid" "$powerSchemesKey\$ultimatePowerGuid" '/s' '/f' 2>$null | Out-Null
+    & 'reg' 'query' "$powerSchemesKey\$ultimatePowerGuid" '/ve' >$null 2>&1
+    $hasUltUser = ($LASTEXITCODE -eq 0)
 }
-if (Test-Path -LiteralPath $ultUserReg) {
+if ($hasUltUser) {
     Set-RegistryValue $powerSchemesKey 'ActivePowerScheme' 'REG_SZ' $ultimatePowerGuid
     Set-RegistryValue $defaultPowerSchemesKey 'ActivePowerScheme' 'REG_SZ' $ultimatePowerGuid
     Write-Output "Activated Ultimate Performance power scheme offline."
@@ -1127,8 +1166,8 @@ if (Test-Path -LiteralPath $ultUserReg) {
 # Disable USB Selective Suspend (AC=0, DC=0) across all offline Power Schemes
 foreach ($schemeBase in @($powerSchemesKey, $defaultPowerSchemesKey)) {
     foreach ($sGuid in @($ultimatePowerGuid, $highPerfPowerGuid, '381b4222-f694-41f0-9685-ff5bb260df2e', $amdPowerGuid)) {
-        $schemeReg = 'Registry::' + ($schemeBase -replace '^HKLM\\', 'HKEY_LOCAL_MACHINE\') + "\$sGuid"
-        if (Test-Path -LiteralPath $schemeReg) {
+        & 'reg' 'query' "$schemeBase\$sGuid" '/ve' >$null 2>&1
+        if ($LASTEXITCODE -eq 0) {
             $usbSubKey = "$schemeBase\$sGuid\2a737441-1930-4402-8d77-b2bebba308a3\48e6b7a6-50f5-4782-a5d4-53bb8f07e226"
             Set-RegistryValue $usbSubKey 'ACSettingIndex' 'REG_DWORD' '0'
             Set-RegistryValue $usbSubKey 'DCSettingIndex' 'REG_DWORD' '0'
@@ -1674,21 +1713,50 @@ if (Test-Path -LiteralPath $tasksPath) {
 }
 Write-Host "Offline scheduled tasks and TaskCache entries have been cleaned."
 Write-Host "Unmounting Registry..."
-reg unload HKLM\zCOMPONENTS | Out-Null
-reg unload HKLM\zDEFAULT | Out-Null
-reg unload HKLM\zNTUSER | Out-Null
-reg unload HKLM\zSOFTWARE | Out-Null
-reg unload HKLM\zSYSTEM | Out-Null
-Write-Output "Cleaning up image..."
-dism.exe /Image:$ScratchDisk\scratchdir /Cleanup-Image /StartComponentCleanup /ResetBase
-Write-Output "Cleanup complete."
+Dismount-RegistryHive 'HKLM\zCOMPONENTS'
+Dismount-RegistryHive 'HKLM\zDEFAULT'
+Dismount-RegistryHive 'HKLM\zNTUSER'
+Dismount-RegistryHive 'HKLM\zSOFTWARE'
+Dismount-RegistryHive 'HKLM\zSYSTEM'
 Write-Output ' '
 Write-Output "Unmounting image..."
-Dismount-WindowsImage -Path $ScratchDisk\scratchdir -Save
-Write-Host "Exporting image..."
-Dism.exe /Export-Image /SourceImageFile:"$ScratchDisk\tiny11\sources\install.wim" /SourceIndex:$index /DestinationImageFile:"$ScratchDisk\tiny11\sources\install2.wim" /Compress:recovery
-Remove-Item -Path "$ScratchDisk\tiny11\sources\install.wim" -Force | Out-Null
-Rename-Item -Path "$ScratchDisk\tiny11\sources\install2.wim" -NewName "install.wim" | Out-Null
+Dismount-WindowsImage -Path "$ScratchDisk\scratchdir" -Save
+
+Write-Host "Exporting single-index recovery-compressed image outside ISO staging folder..."
+$srcInstallWim = "$ScratchDisk\tiny11\sources\install.wim"
+$tmpExportWim  = "$ScratchDisk\install2.wim"
+if (Test-Path -LiteralPath $tmpExportWim) {
+    Remove-Item -LiteralPath $tmpExportWim -Force -ErrorAction SilentlyContinue
+}
+Remove-Item -Path "$ScratchDisk\tiny11\sources\install2.wim" -Force -ErrorAction SilentlyContinue
+Remove-Item -Path "$ScratchDisk\tiny11\sources\install.esd" -Force -ErrorAction SilentlyContinue
+
+& 'Dism.exe' '/Export-Image' "/SourceImageFile:$srcInstallWim" "/SourceIndex:$index" "/DestinationImageFile:$tmpExportWim" '/Compress:recovery'
+if ((-not (Test-Path -LiteralPath $tmpExportWim)) -or ((Get-Item -LiteralPath $tmpExportWim).Length -lt 100MB)) {
+    Write-Error "Failed to export compressed install.wim! Aborting ISO creation to prevent oversized/broken image."
+    Stop-Transcript
+    exit 1
+}
+
+for ($delTry = 1; $delTry -le 6; $delTry++) {
+    if (-not (Test-Path -LiteralPath $srcInstallWim)) { break }
+    Set-ItemProperty -LiteralPath $srcInstallWim -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $srcInstallWim -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $srcInstallWim) {
+        Write-Output "Waiting for install.wim lock to release ($delTry/6)..."
+        Start-Sleep -Seconds 2
+    }
+}
+if (Test-Path -LiteralPath $srcInstallWim) {
+    Write-Error "Could not delete original install.wim (file is still locked)! Aborting so ISO does not contain duplicate WIM files."
+    Remove-Item -LiteralPath $tmpExportWim -Force -ErrorAction SilentlyContinue
+    Stop-Transcript
+    exit 1
+}
+
+Move-Item -LiteralPath $tmpExportWim -Destination $srcInstallWim -Force
+$finalWimGb = [math]::Round(((Get-Item -LiteralPath $srcInstallWim).Length / 1GB), 2)
+Write-Output "Exported final install.wim size: $finalWimGb GB"
 Write-Output "Windows image completed. Continuing with boot.wim."
 Start-Sleep -Seconds 2
 Clear-Host
@@ -1697,13 +1765,13 @@ $wimFilePath = "$ScratchDisk\tiny11\sources\boot.wim"
 & takeown "/F" $wimFilePath | Out-Null
 & icacls $wimFilePath "/grant" "$($adminGroup.Value):(F)"
 Set-ItemProperty -Path $wimFilePath -Name IsReadOnly -Value $false
-Mount-WindowsImage -ImagePath $ScratchDisk\tiny11\sources\boot.wim -Index 2 -Path $ScratchDisk\scratchdir
+Mount-WindowsImage -ImagePath "$ScratchDisk\tiny11\sources\boot.wim" -Index 2 -Path "$ScratchDisk\scratchdir"
 Write-Output "Loading registry..."
-reg load HKLM\zCOMPONENTS $ScratchDisk\scratchdir\Windows\System32\config\COMPONENTS
-reg load HKLM\zDEFAULT $ScratchDisk\scratchdir\Windows\System32\config\default
-reg load HKLM\zNTUSER $ScratchDisk\scratchdir\Users\Default\ntuser.dat
-reg load HKLM\zSOFTWARE $ScratchDisk\scratchdir\Windows\System32\config\SOFTWARE
-reg load HKLM\zSYSTEM $ScratchDisk\scratchdir\Windows\System32\config\SYSTEM
+& 'reg' 'load' 'HKLM\zCOMPONENTS' "$ScratchDisk\scratchdir\Windows\System32\config\COMPONENTS" | Out-Null
+& 'reg' 'load' 'HKLM\zDEFAULT' "$ScratchDisk\scratchdir\Windows\System32\config\default" | Out-Null
+& 'reg' 'load' 'HKLM\zNTUSER' "$ScratchDisk\scratchdir\Users\Default\ntuser.dat" | Out-Null
+& 'reg' 'load' 'HKLM\zSOFTWARE' "$ScratchDisk\scratchdir\Windows\System32\config\SOFTWARE" | Out-Null
+& 'reg' 'load' 'HKLM\zSYSTEM' "$ScratchDisk\scratchdir\Windows\System32\config\SYSTEM" | Out-Null
 
 Write-Output "Bypassing system requirements(on the setup image):"
 Set-RegistryValue 'HKLM\zDEFAULT\Control Panel\UnsupportedHardwareNotificationCache' 'SV1' 'REG_DWORD' '0'
@@ -1719,14 +1787,14 @@ Set-RegistryValue 'HKLM\zSYSTEM\Setup\MoSetup' 'AllowUpgradesWithUnsupportedTPMO
 Write-Output "Tweaking complete!"
 
 Write-Output "Unmounting Registry..."
-reg unload HKLM\zCOMPONENTS | Out-Null
-reg unload HKLM\zDEFAULT | Out-Null
-reg unload HKLM\zNTUSER | Out-Null
-reg unload HKLM\zSOFTWARE | Out-Null
-reg unload HKLM\zSYSTEM | Out-Null
+Dismount-RegistryHive 'HKLM\zCOMPONENTS'
+Dismount-RegistryHive 'HKLM\zDEFAULT'
+Dismount-RegistryHive 'HKLM\zNTUSER'
+Dismount-RegistryHive 'HKLM\zSOFTWARE'
+Dismount-RegistryHive 'HKLM\zSYSTEM'
 
 Write-Output "Unmounting image..."
-Dismount-WindowsImage -Path $ScratchDisk\scratchdir -Save
+Dismount-WindowsImage -Path "$ScratchDisk\scratchdir" -Save
 Clear-Host
 Write-Output "The tiny11 image is now completed. Proceeding with the making of the ISO..."
 
