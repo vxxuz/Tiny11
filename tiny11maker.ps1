@@ -102,22 +102,80 @@ function Remove-RegistryProperty {
     }
 }
 
+function Enable-TokenPrivileges {
+    $privCode = @'
+using System;
+using System.Runtime.InteropServices;
+public static class Tiny11TokenPriv {
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    struct LUID { public uint LowPart; public int HighPart; }
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    struct TOKEN_PRIVILEGES { public int PrivilegeCount; public LUID Luid; public int Attributes; }
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out LUID lpLuid);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, int BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+    public static void EnableAll() {
+        IntPtr hToken = IntPtr.Zero;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x0028, out hToken)) return;
+        try {
+            string[] privs = new[] { "SeTakeOwnershipPrivilege", "SeRestorePrivilege", "SeBackupPrivilege", "SeSecurityPrivilege" };
+            foreach (string name in privs) {
+                LUID luid;
+                if (LookupPrivilegeValue(null, name, out luid)) {
+                    TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES { PrivilegeCount = 1, Luid = luid, Attributes = 0x00000002 };
+                    AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+                }
+            }
+        } finally {
+            if (hToken != IntPtr.Zero) CloseHandle(hToken);
+        }
+    }
+}
+'@
+    try {
+        if (-not ([System.Management.Automation.PSTypeName]'Tiny11TokenPriv').Type) {
+            Add-Type -TypeDefinition $privCode -ErrorAction Stop
+        }
+        [Tiny11TokenPriv]::EnableAll()
+    } catch {
+        Write-Warning "Could not enable token privileges for offline registry ownership: $_"
+    }
+}
+
 function Set-ServiceStartup {
     param (
         [string]$name,
         [int]$start,
         [switch]$removeDelayed,
-        [switch]$removeTriggers
+        [switch]$removeTriggers,
+        [switch]$takeOwnership,
+        [switch]$clearFailure
     )
-    $svcKey = "HKLM\zSYSTEM\ControlSet001\Services\$name"
+    $svcSubKey = "zSYSTEM\ControlSet001\Services\$name"
+    $svcKey = "HKLM\$svcSubKey"
     & 'reg' 'query' $svcKey '/ve' >$null 2>&1
     if ($LASTEXITCODE -eq 0) {
+        if ($takeOwnership) {
+            Grant-OfflineRegTreeOwnership -baseSubKey $svcSubKey
+        }
         Set-RegistryValue $svcKey 'Start' 'REG_DWORD' "$start"
         if ($removeDelayed) {
             Remove-RegistryProperty $svcKey 'DelayedAutostart'
         }
         if ($removeTriggers) {
             Remove-RegistryValue "$svcKey\TriggerInfo"
+        }
+        if ($clearFailure) {
+            Remove-RegistryProperty $svcKey 'FailureActions'
+            Remove-RegistryProperty $svcKey 'FailureActionsOnNonCrashFailures'
+            Remove-RegistryProperty $svcKey 'LaunchProtected'
         }
     }
 }
@@ -154,12 +212,12 @@ function Grant-OfflineRegKeyOwnership {
         $rkOwner = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey(
             $subKey,
             [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree,
-            [System.Security.AccessControl.RegistryRights]'TakeOwnership,ReadPermissions,ChangePermissions'
+            [System.Security.AccessControl.RegistryRights]::TakeOwnership
         )
         if ($null -ne $rkOwner) {
-            $acl = $rkOwner.GetAccessControl([System.Security.AccessControl.AccessControlSections]::Owner)
-            $acl.SetOwner($adminId)
-            $rkOwner.SetAccessControl($acl)
+            $ownerAcl = New-Object System.Security.AccessControl.RegistrySecurity
+            $ownerAcl.SetOwner($adminId)
+            $rkOwner.SetAccessControl($ownerAcl)
         }
     } catch {} finally {
         if ($null -ne $rkOwner) {
@@ -209,6 +267,19 @@ function Grant-OfflineRegTreeOwnership {
     }
     foreach ($child in $childNames) {
         Grant-OfflineRegTreeOwnership -baseSubKey "$baseSubKey\$child"
+    }
+}
+
+function Remove-OfflineRegTree {
+    param (
+        [string]$subKey
+    )
+    $fullKey = "HKLM\$subKey"
+    & 'reg' 'query' $fullKey '/ve' >$null 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        Grant-OfflineRegTreeOwnership -baseSubKey $subKey
+        & 'reg' 'delete' $fullKey '/f' >$null 2>&1
+        Write-Output "Removed protected registry tree: $fullKey"
     }
 }
 
@@ -462,6 +533,7 @@ $packagePrefixes = @(
     'Microsoft.People',
     'Microsoft.PowerAutomateDesktop',
     'Microsoft.ScreenSketch',
+    'Microsoft.SecHealthUI',
     'Microsoft.SkypeApp',
     'Microsoft.SkyDrive',
     'microsoft.microsoftskydrive',
@@ -473,12 +545,14 @@ $packagePrefixes = @(
     'Microsoft.WidgetsPlatformRuntime',
     'Microsoft.Windows.Ai.Copilot.Provider',
     'Microsoft.Windows.AIHub',
+    'Microsoft.Windows.Apprep.ChxApp',
     'Microsoft.Windows.AugLoop.CBS',
     'Microsoft.Windows.Copilot',
     'Microsoft.Windows.CrossDevice',
     'Microsoft.Windows.DevHome',
     'Microsoft.Windows.PeopleExperienceHost',
     'Microsoft.Windows.Photos',
+    'Microsoft.Windows.SecHealthUI',
     'Microsoft.Windows.SecureAssessmentBrowser',
     'Microsoft.Windows.Teams',
     'Microsoft.Windows.VoiceAccess',
@@ -577,15 +651,24 @@ Write-Output "Cleaning up image component store (StartComponentCleanup /ResetBas
 # -------------------------------------------------------------
 
 # -------------------------------------------------------------
-# FORCE DELETE WINSXS COMPONENT PAYLOADS & PHYSICAL FILES (WEBVIEW2 PRESERVED)
+# FORCE DELETE WINSXS COMPONENT PAYLOADS & PHYSICAL FILES (WEBVIEW2, FIREWALL & MANUAL DRIVER/MSI PRESERVED)
 # -------------------------------------------------------------
-Write-Output "Removing Game Bar, Xbox, Edge (keeping WebView2), OneDrive, AI/Copilot, Accessibility, and WinSxS Payloads..."
+Write-Output "Removing Game Bar, Xbox, Edge (keeping WebView2), OneDrive, AI/Copilot, Accessibility, Windows Security/Defender, Windows Update & WinSxS Payloads..."
 
-# 1. WinSxS Game Bar / CaptureService / XboxGamingOverlay Payloads
+# 1. WinSxS Game Bar, CaptureService, XboxGamingOverlay, Defender & SecHealthUI Payloads
+# (Note: wscapi.dll, amsi.dll, mpssvc/BFE firewall, and wuapi.dll WinSxS packages are intentionally preserved)
 $winSxsPaths = @(
     "$ScratchDisk\scratchdir\Windows\WinSxS\*windows-gaming-ui-gamebar-component*",
     "$ScratchDisk\scratchdir\Windows\WinSxS\*captureservice*",
-    "$ScratchDisk\scratchdir\Windows\WinSxS\*xboxgamingoverlay*"
+    "$ScratchDisk\scratchdir\Windows\WinSxS\*xboxgamingoverlay*",
+    "$ScratchDisk\scratchdir\Windows\WinSxS\*windows-defender-am-sigs*",
+    "$ScratchDisk\scratchdir\Windows\WinSxS\*windows-defender-service*",
+    "$ScratchDisk\scratchdir\Windows\WinSxS\*windows-defender-driver*",
+    "$ScratchDisk\scratchdir\Windows\WinSxS\*windows-defender-nis*",
+    "$ScratchDisk\scratchdir\Windows\WinSxS\*windows-defender-client*",
+    "$ScratchDisk\scratchdir\Windows\WinSxS\*windows-defender-core*",
+    "$ScratchDisk\scratchdir\Windows\WinSxS\*windows-defender-management*",
+    "$ScratchDisk\scratchdir\Windows\WinSxS\*microsoft-windows-sechealthui*"
 )
 
 foreach ($path in $winSxsPaths) {
@@ -598,7 +681,7 @@ foreach ($path in $winSxsPaths) {
     }
 }
 
-# 2. Application & Residual Folders (EdgeWebView intentionally preserved)
+# 2. Application, Defender/SecurityHealth, Windows Update Stack (UUS) & Residual Folders (EdgeWebView preserved)
 $nukePaths = @(
     "$ScratchDisk\scratchdir\Program Files (x86)\Microsoft\Edge",
     "$ScratchDisk\scratchdir\Program Files (x86)\Microsoft\EdgeUpdate",
@@ -622,6 +705,21 @@ $nukePaths = @(
     "$ScratchDisk\scratchdir\Program Files\WindowsApps\Microsoft.XboxGameOverlay*",
     "$ScratchDisk\scratchdir\Program Files\WindowsApps\Microsoft.GamingApp*",
     "$ScratchDisk\scratchdir\Windows\SystemApps\Microsoft.XboxGameCallableUI*",
+    "$ScratchDisk\scratchdir\Program Files\Windows Defender",
+    "$ScratchDisk\scratchdir\Program Files\Windows Defender Advanced Threat Protection",
+    "$ScratchDisk\scratchdir\Program Files (x86)\Windows Defender",
+    "$ScratchDisk\scratchdir\ProgramData\Microsoft\Windows Defender",
+    "$ScratchDisk\scratchdir\ProgramData\Microsoft\Windows Defender Advanced Threat Protection",
+    "$ScratchDisk\scratchdir\Program Files\WindowsApps\Microsoft.SecHealthUI*",
+    "$ScratchDisk\scratchdir\Program Files\WindowsApps\Microsoft.Windows.SecHealthUI*",
+    "$ScratchDisk\scratchdir\Windows\SystemApps\Microsoft.Windows.SecHealthUI*",
+    "$ScratchDisk\scratchdir\Windows\SystemApps\Microsoft.Windows.Apprep.ChxApp*",
+    "$ScratchDisk\scratchdir\Windows\System32\SecurityHealth",
+    "$ScratchDisk\scratchdir\Windows\System32\drivers\wd",
+    "$ScratchDisk\scratchdir\Windows\System32\WindowsPowerShell\v1.0\Modules\Defender",
+    "$ScratchDisk\scratchdir\Windows\System32\WindowsPowerShell\v1.0\Modules\DefenderPerformance",
+    "$ScratchDisk\scratchdir\Windows\UUS",
+    "$ScratchDisk\scratchdir\Windows\SoftwareDistribution",
     "$ScratchDisk\scratchdir\Users\Default\AppData\Local\Microsoft\OneDrive",
     "$ScratchDisk\scratchdir\Users\Default\OneDrive",
     "$ScratchDisk\scratchdir\ProgramData\Microsoft OneDrive",
@@ -640,7 +738,8 @@ foreach ($path in $nukePaths) {
     }
 }
 
-# 3. System Executables (OneDrive, GameBar/Capture, & Accessibility Binaries)
+# 3. System Executables & Drivers (OneDrive, GameBar/Capture, Accessibility, Windows Security/Defender/WdBoot, Windows Update Payloads)
+# Preserved: wscapi.dll, amsi.dll, mpssvc/bfe firewall, wuapi.dll, qmgr.dll, TrustedInstaller, msiexec, pnputil
 $sysFiles = @(
     "$ScratchDisk\scratchdir\Windows\System32\OneDriveSetup.exe",
     "$ScratchDisk\scratchdir\Windows\SysWOW64\OneDriveSetup.exe",
@@ -651,7 +750,51 @@ $sysFiles = @(
     "$ScratchDisk\scratchdir\Windows\System32\Magnify.exe",
     "$ScratchDisk\scratchdir\Windows\System32\osk.exe",
     "$ScratchDisk\scratchdir\Windows\System32\VoiceAccess.exe",
-    "$ScratchDisk\scratchdir\Windows\System32\LiveCaptions.exe"
+    "$ScratchDisk\scratchdir\Windows\System32\LiveCaptions.exe",
+    # Windows Security / Defender / SmartScreen / ELAM WdBoot / Sgrm
+    "$ScratchDisk\scratchdir\Windows\System32\SecurityHealthSystray.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\SecurityHealthHost.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\SecurityHealthService.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\SecurityHealthAgent.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\SecurityHealthCore.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\SecurityHealthSSO.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\SecurityHealthUdk.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\smartscreen.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\smartscreenps.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\wscsvc.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\wscisvif.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\wscproxystub.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\SgrmBroker.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\SgrmLpac.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\drivers\WdBoot.sys",
+    "$ScratchDisk\scratchdir\Windows\System32\drivers\WdFilter.sys",
+    "$ScratchDisk\scratchdir\Windows\System32\drivers\WdNisDrv.sys",
+    "$ScratchDisk\scratchdir\Windows\System32\drivers\MsSecCore.sys",
+    "$ScratchDisk\scratchdir\Windows\System32\drivers\MsSecFlt.sys",
+    "$ScratchDisk\scratchdir\Windows\System32\drivers\MsSecWfp.sys",
+    "$ScratchDisk\scratchdir\Windows\System32\drivers\wtd.sys",
+    "$ScratchDisk\scratchdir\Windows\System32\drivers\SgrmAgent.sys",
+    "$ScratchDisk\scratchdir\Windows\ELAMBKUP\WdBoot.sys",
+    # Windows Update / USO / WaaSMedic / Delivery Optimization / SIH Payloads
+    "$ScratchDisk\scratchdir\Windows\System32\wuaueng.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\wuauclt.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\usoclient.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\usocoreworker.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\MoUsoCoreWorker.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\usosvc.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\WaaSMedicAgent.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\WaaSMedicSvc.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\WaaSMedicCapsule.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\WaaSMedicPS.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\WaaSAssessment.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\dosvc.dll",
+    "$ScratchDisk\scratchdir\Windows\System32\uhssvc.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\SIHClient.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\MusNotification.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\MusNotificationUx.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\MusNotifyIcon.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\UPFC.exe",
+    "$ScratchDisk\scratchdir\Windows\System32\SedSvc.exe"
 )
 
 foreach ($target in $sysFiles) {
@@ -663,7 +806,7 @@ foreach ($target in $sysFiles) {
     }
 }
 
-# 4. Clean Start Menu Shortcuts (OneDrive, Edge, Store, Accessibility) & Broken WindowsApps Stubs
+# 4. Clean Start Menu Shortcuts (OneDrive, Edge, Store, Accessibility, Windows Security) & Broken WindowsApps Stubs
 $shortcutRoots = @(
     "$ScratchDisk\scratchdir\ProgramData\Microsoft\Windows\Start Menu",
     "$ScratchDisk\scratchdir\Users\Default\AppData\Roaming\Microsoft\Windows\Start Menu",
@@ -671,7 +814,7 @@ $shortcutRoots = @(
     "$ScratchDisk\scratchdir\Users\Public\Desktop"
 )
 $shortcutPatterns = @(
-    '*Microsoft Edge*', '*OneDrive*', '*Microsoft Store*',
+    '*Microsoft Edge*', '*OneDrive*', '*Microsoft Store*', '*Windows Security*',
     '*Magnifier*', '*Narrator*', '*On-Screen Keyboard*', '*On Screen Keyboard*',
     '*Voice access*', '*Live captions*', '*Speech Recognition*'
 )
@@ -705,6 +848,7 @@ Clear-Host
 # -------------------------------------------------------------
 # REGISTRY TWEAKS
 # -------------------------------------------------------------
+Enable-TokenPrivileges
 Write-Output "Loading registry..."
 & 'reg' 'load' 'HKLM\zCOMPONENTS' "$ScratchDisk\scratchdir\Windows\System32\config\COMPONENTS" | Out-Null
 & 'reg' 'load' 'HKLM\zDEFAULT' "$ScratchDisk\scratchdir\Windows\System32\config\default" | Out-Null
@@ -798,10 +942,10 @@ Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Windows Mail' 'Prev
 # FSOS-X R12H1 (v12.1) PLAYBOOK TWEAKS START (100% OFFLINE ISO BUILD)
 # Selected Profile:
 # - Browser: None (Pure Offline ISO)
-# - Strip: Remove Edge (keep WebView2), Bloatware, Xbox & Gamebar, Store, AI, OneDrive, Accessibility
-# - Privacy & Security: Harden Privacy Further, Disable Security Mitigations (keep Defender/SmartScreen & Hyper-V)
-# - Power & Services: Disable Power Saving (Desktop), Disable Printing, Wi-Fi, Bluetooth, Location, Auto Driver Updates (keep Storage Sense)
-# - Visuals & Shell: Disable Animations (keep Light Theme, Transparency, Stock Wallpaper, Win11 Layout)
+# - Strip: Remove Edge (keep WebView2), Bloatware, Xbox & Gamebar, Store, AI, OneDrive, Accessibility, Windows Security/Defender/SmartScreen/WdBoot, Windows Update Payloads
+# - Privacy & Security: Harden Privacy Further, Disable Security Mitigations & Total Windows Security Removal (keep Firewall BFE/mpssvc & Hyper-V)
+# - Power & Services: Disable Power Saving (Desktop), Total Windows Update & Auto Driver Updates Lockout, Disable Printing, Wi-Fi, Bluetooth, Location (keep Storage Sense)
+# - Visuals & Shell: Disable Animations, Hide Windows Security & Windows Update in Settings (keep Light Theme, Transparency, Stock Wallpaper, Win11 Layout)
 # - Extras (100% Offline): SetTimerResolution.exe (via HKLM Run) + FSOS AMD Gaming & Ultimate Performance Power Plans (offline hive inject)
 # ==============================================================
 Write-Output "Applying FSOS-X R12H1 (v12.1) Playbook Tweaks..."
@@ -842,11 +986,14 @@ $deprovisionedFamilies = @(
     'Microsoft.SkyDrive_8wekyb3d8bbwe',
     'microsoft.microsoftskydrive_8wekyb3d8bbwe',
     'Microsoft.StorePurchaseApp_8wekyb3d8bbwe',
+    'Microsoft.SecHealthUI_8wekyb3d8bbwe',
     'Microsoft.Todos_8wekyb3d8bbwe',
     'Microsoft.WidgetsPlatformRuntime_8wekyb3d8bbwe',
     'Microsoft.Windows.Ai.Copilot.Provider_cw5n1h2txyewy',
+    'Microsoft.Windows.Apprep.ChxApp_cw5n1h2txyewy',
     'Microsoft.Windows.Copilot_cw5n1h2txyewy',
     'Microsoft.Windows.DevHome_8wekyb3d8bbwe',
+    'Microsoft.Windows.SecHealthUI_cw5n1h2txyewy',
     'Microsoft.WindowsAlarms_8wekyb3d8bbwe',
     'Microsoft.WindowsFeedbackHub_8wekyb3d8bbwe',
     'Microsoft.WindowsMaps_8wekyb3d8bbwe',
@@ -890,7 +1037,7 @@ foreach ($asRoot in @(
     }
 }
 
-# [2] Windows Update Pause (R12H1 3650-Day Cap) & Auto Driver Updates Off
+# [2] Total Windows Update, Delivery Optimization & Auto Driver Updates Lockout (100% Disabled)
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'FlightSettingsMaxPauseDays' 'REG_DWORD' '3650'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseFeatureUpdatesStartTime' 'REG_SZ' '2025-01-01T00:00:00Z'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'PauseFeatureUpdatesEndTime' 'REG_SZ' '2033-01-01T00:00:00Z'
@@ -903,27 +1050,49 @@ Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'TrayIcon
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'RestartNotificationsAllowed2' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\Orchestrator\UScheduler_Oobe' 'BlockedOobeUpdaters' 'REG_SZ' '["MS_Outlook","MS_Copilot","MS_CopilotUpdate","MS_WindowsCopilot","MS_WindowsAIX","MS_WindowsPhoton","MS_DevHome"]'
 
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'DoNotConnectToWindowsUpdateInternetLocations' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'DisableWindowsUpdateAccess' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'SetDisableUXWUAccess' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'DisableDualScan' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'DisableOSUpgrade' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'UpdateNotificationLevel' 'REG_DWORD' '2'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'SetUpdateNotificationLevel' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'SetAllowOptionalContent' 'REG_DWORD' '1'
-Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'AllowOptionalContent' 'REG_DWORD' '3'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'AllowOptionalContent' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'AUPowerManagement' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'DeferFeatureUpdates' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'DeferFeatureUpdatesPeriodInDays' 'REG_DWORD' '365'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'ManagePreviewBuilds' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'ManagePreviewBuildsPolicyValue' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'TargetReleaseVersion' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAutoUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'AUOptions' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'AutoInstallMinorUpdates' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'AllowMUUpdateService' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'UseWUServer' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAUAsDefaultShutdownOption' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zNTUSER\Software\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAUAsDefaultShutdownOption' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'NoAutoRebootWithLoggedOnUsers' 'REG_DWORD' '1'
-Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' 'AUOptions' 'REG_DWORD' '2'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoWindowsUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoWindowsUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zDEFAULT\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'NoWindowsUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Policies\WindowsUpdate' 'DisableWindowsUpdateAccess' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zNTUSER\Software\Microsoft\Windows\CurrentVersion\Policies\WindowsUpdate' 'DisableWindowsUpdateAccess' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization' 'DODownloadMode' 'REG_DWORD' '100'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\DeliveryOptimization\Config' 'DODownloadMode' 'REG_DWORD' '100'
 
-# Disable Auto Driver Updates (disable-auto-driver-updates)
+# Disable Auto Driver Updates & Device Metadata Downloads (manual driver .exe/.inf install preserved)
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching' 'SearchOrderConfig' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching' 'DontSearchWindowsUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\DriverSearching' 'DriverUpdateWizardWuSearchEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\DriverSearching' 'DontSearchWindowsUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\DriverSearching' 'SearchOrderConfig' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\Device Metadata' 'PreventDeviceMetadataFromNetwork' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\WindowsUpdate' 'ExcludeWUDriversInQualityUpdate' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\WindowsUpdate\UX\Settings' 'ExcludeWUDriversInQualityUpdate' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\current\device\Update' 'ExcludeWUDriversInQualityUpdate' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\current\device\Update' 'AllowAutoUpdate' 'REG_DWORD' '5'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\current\device\Update' 'AllowUpdateService' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\default\Update' 'ExcludeWUDriversInQualityUpdate' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\PolicyManager\default\Update\ExcludeWUDriversInQualityUpdate' 'value' 'REG_DWORD' '1'
 
@@ -948,12 +1117,13 @@ Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\MicrosoftEdge\Main' 'AllowP
 Set-RegistryValue 'HKLM\zSOFTWARE\OEM\MicrosoftEdge' 'AutoLaunchOnLogonBehavior' 'REG_DWORD' '0'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' 'DisableEdgeDesktopShortcutCreation' 'REG_DWORD' '1'
 
-# Remove Store policies (remove-store)
+# Remove Store policies & Hide Windows Security + Windows Update in Settings
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\PushNotifications' 'NoCloudApplicationNotification' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\WindowsStore' 'RemoveWindowsStore' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\WindowsStore' 'DisableOSUpgrade' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\WindowsStore' 'AutoDownload' 'REG_DWORD' '2'
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\WindowsStore\WindowsUpdate' 'AutoDownload' 'REG_DWORD' '2'
-Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'SettingsPageVisibility' 'REG_SZ' 'hide:maps;maps-downloadmaps;windowsinsider'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Explorer' 'SettingsPageVisibility' 'REG_SZ' 'hide:maps;maps-downloadmaps;windowsinsider;windowsdefender;windowsupdate;windowsupdate-action;windowsupdate-options;windowsupdate-activehours;windowsupdate-restartoptions;windowsupdate-history;windowsupdate-optionalupdates;windowsupdate-seekerondemand;delivery-optimization'
 
 # Remove OneDrive Explorer Pin & Run hooks (remove-onedrive)
 Remove-RegistryProperty 'HKLM\zDEFAULT\Software\Microsoft\Windows\CurrentVersion\Run' 'OneDriveSetup'
@@ -1034,7 +1204,7 @@ foreach ($proto in @('ms-gamebar', 'ms-gamebarservices', 'ms-gamingoverlay')) {
     Set-RegistryDefaultValue "HKLM\zSOFTWARE\Classes\$proto\shell\open\command" 'REG_SZ' '"C:\Windows\System32\systray.exe"'
 }
 
-# [4] Disable Security Mitigations (Spectre/Meltdown, VBS/Core Isolation, IOMMU — Hyper-V & Defender/SmartScreen preserved)
+# [4] Disable Security Mitigations (Spectre/Meltdown, VBS/Core Isolation, IOMMU — Firewall BFE/mpssvc & Hyper-V preserved)
 Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\Memory Management' 'FeatureSettingsOverride' 'REG_DWORD' '3'
 Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\Memory Management' 'FeatureSettingsOverrideMask' 'REG_DWORD' '3'
 Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\GraphicsDrivers' 'IOMMUFlags' 'REG_DWORD' '0'
@@ -1059,6 +1229,76 @@ Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\DeviceGuard\Scenari
 Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\kernel' 'DisableExceptionChainValidation' 'REG_DWORD' '1'
 Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\kernel' 'MitigationOptions' 'REG_BINARY' '000222022200220000000000000000000000000000000000'
 Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control\Session Manager\kernel' 'MitigationAuditOptions' 'REG_BINARY' '000000000000000000000000000000000000000000000000'
+
+# [4b] Total Windows Security, Defender, Tamper Protection, SmartScreen, WTDS, AMSI Provider & Context Menu Removal
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender' 'DisableAntiSpyware' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender' 'DisableAntiVirus' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender' 'DisableRoutinelyTakingAction' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender' 'ServiceKeepAlive' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender' 'AllowFastServiceStartup' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender' 'PUAProtection' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection' 'DisableRealtimeMonitoring' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection' 'DisableBehaviorMonitoring' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection' 'DisableOnAccessProtection' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection' 'DisableScanOnRealtimeEnable' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection' 'DisableIOAVProtection' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\Real-Time Protection' 'DisableScriptScanning' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\Spynet' 'SpyNetReporting' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\Spynet' 'SubmitSamplesConsent' 'REG_DWORD' '2'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\Spynet' 'DisableBlockAtFirstSeen' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\MpEngine' 'MpEnablePus' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\Reporting' 'DisableEnhancedNotifications' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\Reporting' 'DisableGenericRePorts' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender\SmartScreen' 'ConfigureAppInstallControlEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender Security Center\Notifications' 'DisableNotifications' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender Security Center\Notifications' 'DisableEnhancedNotifications' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows Defender Security Center\Systray' 'HideSystray' 'REG_DWORD' '1'
+
+# Disable Tamper Protection & core Defender runtime flags inside protected zSOFTWARE\Microsoft\Windows Defender
+Grant-OfflineRegTreeOwnership -baseSubKey 'zSOFTWARE\Microsoft\Windows Defender'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows Defender' 'DisableAntiSpyware' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows Defender' 'DisableAntiVirus' 'REG_DWORD' '1'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows Defender\Features' 'TamperProtection' 'REG_DWORD' '0'
+
+# Remove SecurityHealth / Defender autostart, systray & ETW autologgers
+Remove-RegistryProperty 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Run' 'SecurityHealth'
+Remove-RegistryProperty 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Run' 'WindowsDefender'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run' 'SecurityHealth' 'REG_BINARY' '030000000000000000000000'
+Set-RegistryValue 'HKLM\zDEFAULT\SOFTWARE\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.SystemToast.SecurityAndMaintenance' 'Enabled' 'REG_DWORD' '0'
+foreach ($defLogger in @('DefenderApiLogger', 'DefenderAuditLogger')) {
+    $logKey = "HKLM\zSYSTEM\ControlSet001\Control\WMI\Autologger\$defLogger"
+    & 'reg' 'query' $logKey '/ve' >$null 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        Set-RegistryValue $logKey 'Start' 'REG_DWORD' '0'
+    }
+}
+
+# Disable SmartScreen, WTDS Phishing Protection & Attachment AV Scan across machine and user hives
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Explorer' 'SmartScreenEnabled' 'REG_SZ' 'Off'
+Set-RegistryValue 'HKLM\zSOFTWARE\Policies\Microsoft\Windows\System' 'EnableSmartScreen' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\WTDS\Components' 'ServiceEnabled' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\WTDS\Components' 'NotifyMalicious' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\WTDS\Components' 'NotifyPasswordReuse' 'REG_DWORD' '0'
+Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\Policies\Attachments' 'ScanWithAntiVirus' 'REG_DWORD' '1'
+foreach ($secHive in @('HKLM\zNTUSER', 'HKLM\zDEFAULT')) {
+    Set-RegistryValue "$secHive\SOFTWARE\Microsoft\Windows\CurrentVersion\AppHost" 'EnableWebContentEvaluation' 'REG_DWORD' '0'
+    Set-RegistryValue "$secHive\SOFTWARE\Microsoft\Windows\CurrentVersion\AppHost" 'PreventOverride' 'REG_DWORD' '0'
+    Set-RegistryValue "$secHive\SOFTWARE\Microsoft\Edge" 'SmartScreenEnabled' 'REG_DWORD' '0'
+    Set-RegistryValue "$secHive\Software\Microsoft\Windows\CurrentVersion\Policies\Attachments" 'SaveZoneInformation' 'REG_DWORD' '1'
+    Set-RegistryValue "$secHive\Software\Microsoft\Windows\CurrentVersion\Policies\Attachments" 'ScanWithAntiVirus' 'REG_DWORD' '1'
+    Set-RegistryValue "$secHive\Software\Microsoft\Windows\CurrentVersion\Policies\Associations" 'DefaultFileTypeRisk' 'REG_DWORD' '6152'
+}
+
+# Remove Defender AMSI provider (keeps amsi.dll intact for PowerShell/.NET), windowsdefender: protocol & "Scan with Defender" shell menu
+Remove-OfflineRegTree -subKey 'zSOFTWARE\Microsoft\AMSI\Providers\{2781761E-28E0-4109-99FE-B9D127C57AFE}'
+Remove-OfflineRegTree -subKey 'zSOFTWARE\Classes\windowsdefender'
+Remove-RegistryValue 'HKLM\zNTUSER\Software\Classes\windowsdefender'
+Remove-OfflineRegTree -subKey 'zSOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\PackageRepository\Extensions\windows.protocol\windowsdefender'
+Remove-OfflineRegTree -subKey 'zSOFTWARE\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\PackageRepository\Extensions\windows.protocol\windowsdefenderlink'
+Remove-OfflineRegTree -subKey 'zSOFTWARE\Classes\*\shellex\ContextMenuHandlers\EPP'
+Remove-OfflineRegTree -subKey 'zSOFTWARE\Classes\Directory\shellex\ContextMenuHandlers\EPP'
+Remove-OfflineRegTree -subKey 'zSOFTWARE\Classes\Drive\shellex\ContextMenuHandlers\EPP'
+Remove-OfflineRegTree -subKey 'zSOFTWARE\Classes\CLSID\{09A47860-11B0-4DA5-AFA5-26D86198A780}'
 
 # [5] Phase 4 Gaming, Latency, Input Queue, 1:1 Mouse Curve & Power Saving Off (Desktop)
 Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Control' 'SvcHostSplitThresholdInKB' 'REG_DWORD' '4294967295'
@@ -1411,10 +1651,27 @@ foreach ($accSub in @('HighContrast', 'Blind Access', 'On', 'Keyboard Preference
     Set-RegistryValue "HKLM\zNTUSER\Control Panel\Accessibility\$accSub" 'Flags' 'REG_SZ' '0'
 }
 
-# [8] Services Configuration (Safe Offline Check — Defender & Hyper-V Untouched)
+# [8] Services Configuration (Defender/Security Services Removed, WU Services Locked Off — Firewall BFE/mpssvc, TrustedInstaller, msiserver, DeviceInstall & Hyper-V Preserved)
+$defenderServicesToRemove = @(
+    'WinDefend', 'WdBoot', 'WdFilter', 'WdNisDrv', 'WdNisSvc',
+    'MsSecCore', 'MsSecFlt', 'MsSecWfp', 'MDCoreSvc', 'wtd',
+    'SecurityHealthService', 'Sense', 'wscsvc',
+    'SgrmAgent', 'SgrmBroker',
+    'webthreatdefsvc', 'webthreatdefusersvc'
+)
+foreach ($defSvc in $defenderServicesToRemove) {
+    Remove-OfflineRegTree -subKey "zSYSTEM\ControlSet001\Services\$defSvc"
+    # Belt-and-suspenders safety fallback (critical for WdBoot ELAM Start=0) if a protected key resisted deletion
+    Set-ServiceStartup -name $defSvc -start 4 -takeOwnership -removeDelayed -removeTriggers -clearFailure
+}
+
+$wuServicesToLock = @('wuauserv', 'UsoSvc', 'WaaSMedicSvc', 'DoSvc', 'BITS', 'uhssvc', 'whesvc', 'sedsvc')
+foreach ($wuSvc in $wuServicesToLock) {
+    Set-ServiceStartup -name $wuSvc -start 4 -takeOwnership -removeDelayed -removeTriggers -clearFailure
+}
+
 $servicesToDisable = @(
-    # Core FSOS-X Telemetry, Update & Legacy Services
-    'WaaSMedicSvc', 'wuauserv', 'UsoSvc', 'BITS', 'uhssvc', 'whesvc',
+    # Core FSOS-X Telemetry & Legacy Services
     'DiagTrack', 'dmwappushservice', 'diagnosticshub.standardcollector.service', 'Telemetry',
     'wisvc', 'InventorySvc', 'WpnService', 'WerSvc', 'wercplsupport',
     'troubleshootingsvc', 'UCPD', 'WPCMonSvc', 'diagsvc', 'Wecsvc',
@@ -1661,43 +1918,11 @@ $offlineTasksToRemove = @(
     'Microsoft\Windows\Input\syncpensettings',
     'Microsoft\Windows\CrossDevice\CleanupResumeTimelineData',
     'Microsoft\Windows\SystemUptime\Resume on Boot',
-    'Microsoft\Windows\UpdateOrchestrator\AC Power Download',
-    'Microsoft\Windows\UpdateOrchestrator\AC Power Install',
-    'Microsoft\Windows\UpdateOrchestrator\Backup Scan',
-    'Microsoft\Windows\UpdateOrchestrator\Battery Saver Deferred Install',
-    'Microsoft\Windows\UpdateOrchestrator\Driver Install',
-    'Microsoft\Windows\UpdateOrchestrator\Maintenance Install',
-    'Microsoft\Windows\UpdateOrchestrator\MusUx_LogonUpdateResults',
-    'Microsoft\Windows\UpdateOrchestrator\MusUx_UpdateInterval',
-    'Microsoft\Windows\UpdateOrchestrator\Policy Install',
-    'Microsoft\Windows\UpdateOrchestrator\Reboot',
-    'Microsoft\Windows\UpdateOrchestrator\Reboot_AC',
-    'Microsoft\Windows\UpdateOrchestrator\Reboot_Battery',
-    'Microsoft\Windows\UpdateOrchestrator\Refresh Settings',
-    'Microsoft\Windows\UpdateOrchestrator\Report Policies',
-    'Microsoft\Windows\UpdateOrchestrator\Report policies',
-    'Microsoft\Windows\UpdateOrchestrator\Resume On Boot',
-    'Microsoft\Windows\UpdateOrchestrator\Schedule Maintenance Work',
-    'Microsoft\Windows\UpdateOrchestrator\Schedule Retry Scan',
-    'Microsoft\Windows\UpdateOrchestrator\Schedule Wake To Work',
-    'Microsoft\Windows\UpdateOrchestrator\Start Oobe Expedite Work',
-    'Microsoft\Windows\UpdateOrchestrator\StartOobeAppsScan',
-    'Microsoft\Windows\UpdateOrchestrator\StartOobeAppsScan_LicenseAccepted',
-    'Microsoft\Windows\UpdateOrchestrator\StartOobeAppsScan_OobeAppReady',
-    'Microsoft\Windows\UpdateOrchestrator\StartOobeAppsScanAfterUpdate',
-    'Microsoft\Windows\UpdateOrchestrator\UIEOrchestrator',
-    'Microsoft\Windows\UpdateOrchestrator\Universal Orchestrator Idle Start',
-    'Microsoft\Windows\UpdateOrchestrator\Universal Orchestrator Start',
-    'Microsoft\Windows\UpdateOrchestrator\USO_UxBroker',
-    'Microsoft\Windows\UpdateOrchestrator\USO_UxBroker_Display',
-    'Microsoft\Windows\UpdateOrchestrator\USO_UxBroker_ReadyToReboot',
-    'Microsoft\Windows\UpdateOrchestrator\UUS Failover Task',
-    'Microsoft\Windows\WindowsUpdate\Automatic App Update',
-    'Microsoft\Windows\WindowsUpdate\Scheduled Start',
-    'Microsoft\Windows\WindowsUpdate\Scheduled Start With Network',
-    'Microsoft\Windows\WindowsUpdate\sih',
-    'Microsoft\Windows\WindowsUpdate\sihboot',
-    'Microsoft\Windows\WindowsUpdate\sihpostreboot',
+    'Microsoft\Windows\Windows Defender',
+    'Microsoft\Windows\ExploitGuard',
+    'Microsoft\Windows\UNP',
+    'Microsoft\Windows\UpdateOrchestrator',
+    'Microsoft\Windows\WindowsUpdate',
     'Microsoft\XblGameSave'
 )
 foreach ($relTask in $offlineTasksToRemove) {
