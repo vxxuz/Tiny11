@@ -1702,12 +1702,13 @@ Set-ServiceStartup -name 'lfsvc' -start 4 -removeTriggers
 Set-ServiceStartup -name 'WlanSvc' -start 3
 Remove-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\CaptureService'
 
-foreach ($autoSvc in @('Schedule', 'EventLog', 'RpcSs', 'RpcEptMapper', 'DcomLaunch', 'Winmgmt', 'LanmanWorkstation', 'NlaSvc', 'netprofm', 'Dnscache', 'Dhcp', 'iphlpsvc', 'tcpipreg', 'WSearch')) {
+foreach ($autoSvc in @('Schedule', 'EventLog', 'RpcSs', 'RpcEptMapper', 'DcomLaunch', 'Winmgmt', 'LanmanWorkstation', 'Netman', 'NcbService', 'Wcmsvc', 'nsi', 'NlaSvc', 'netprofm', 'Dnscache', 'Dhcp', 'iphlpsvc', 'tcpipreg', 'WSearch')) {
     Set-ServiceStartup -name $autoSvc -start 2 -removeDelayed
 }
-foreach ($manualSvc in @('DevQueryBroker', 'DevicesFlowUserSvc', 'WdiServiceHost', 'WdiSystemHost', 'wmiApSrv')) {
+foreach ($manualSvc in @('NetSetupSvc', 'DevQueryBroker', 'DevicesFlowUserSvc', 'WdiServiceHost', 'WdiSystemHost', 'wmiApSrv')) {
     Set-ServiceStartup -name $manualSvc -start 3
 }
+Set-RegistryValue 'HKLM\zSYSTEM\ControlSet001\Services\NlaSvc\Parameters\Internet' 'EnableActiveProbing' 'REG_DWORD' '1'
 
 # [9] Phase 5 & 6: Shell, Start Menu, Taskbar, Explorer & Right-Click Utility Menus
 Set-RegistryValue 'HKLM\zSOFTWARE\Microsoft\Windows\CurrentVersion\ImmersiveShell' 'SignInMode' 'REG_DWORD' '1'
